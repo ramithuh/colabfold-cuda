@@ -41,7 +41,7 @@ search). See the [top README](../README.md#what-you-need).
 | `openbind0` | OpenBind-0 | 351 MB | |
 | `mol1` | Mol-1 (Molence Bio) | 503 MB | built on Protenix-2, with a wider pair representation (448 channels) and a different trunk |
 | `helico` | Helico (Open-Athena) | 232 MB | Protenix v1 trained without alignments and conditioned on a residue contact map instead (`--contacts=`, [below](#contacts-helico)); takes no alignment and no template (both refused) |
-| `nucleo1` | Nucleo (`nucleo_post_casp` v1.0.3, Apache-2.0) | not published: `--weights=<dir>` of a blob converted from its checkpoint (1.0 GB in float32) | Protenix v1 retrained for RNA, without its template and contact-map conditioning: reads an RNA chain's alignment (`unpairedMsa`) as well as a protein's, takes no template (refused), counts every chain as its own entity, and adds `ptm_rna` - the pTM over the RNA tokens at US-align's RNA d0 - to the summary |
+| `nucleo1` | Nucleo (`nucleo_post_casp` v1.0.3, Apache-2.0) | not published: `--weights=<dir>` of a blob converted from its checkpoint (1.1 GB in float32) | Protenix v1 retrained for RNA: reads an RNA chain's alignment (`unpairedMsa`) as well as a protein's, counts every chain as its own entity, and adds `ptm_rna` - the pTM over the RNA tokens at US-align's RNA d0 - to the summary. Conditioned on a secondary structure, signed contacts and RNA templates ([below](#secondary-structure-contacts-and-rna-templates-nucleo)); takes no protein template (refused) |
 
 Every model other than Boltz-2 and Chai-1 refuses a job that carries pocket or contact constraints.
 
@@ -138,6 +138,40 @@ model never saw one asserted. Listing the ABSENT pairs too is worth having when 
 true contacts with every other pair marked absent fold to 1.9 Å.
 
     ./cf-mfold --sequence=$SEQ --out=mf && ./cf-af3 --model=helico --sequence=$SEQ --contacts=mf/contacts.json --defaults
+
+### Secondary structure, contacts and RNA templates (Nucleo)
+
+`--model=nucleo1` can be told what pairs and what a chain looks like. None of it is a feature unless asked for: a
+job without it folds exactly as before.
+
+| flag | |
+|---|---|
+| `--ss=<dot-bracket>` | a secondary structure over every polymer residue: `()` `[]` `{}` `<>` and `Aa` `Bb` ... pair (so a pseudoknot is written `(((..[[[.)))..]]]`), `.` `-` `,` `_` are unpaired, and `:` or `&` separate the chains (a pair may close in another chain). Its length is the chains', exactly; a structure of dots alone is none |
+| `--contacts=<file>` | signed contacts, a pair a line: `i j [weight]` (the first chain) or `A:i B:j [weight]` (A the first polymer chain, B the second, ...), `#` a comment. A weight above 0 says IN CONTACT (1 when absent), below 0 APART, 0 NEITHER; a pair not listed is unknown. Residues are 1-based within their chain |
+| `--template=<file>[:<chain>][@<query chain>][#<lo>-<hi>[+<lo>-<hi>]]` | an RNA template: a PDB or mmCIF file's C1' atoms (C1* where there is no C1'), as pairwise distances. `,` separates slots, four at most. With no chain named, query chain k reads the file's chain A + k (else its k-th); `#` keeps only those query residues, so `--template=a.pdb:A#1-16,b.pdb:A#17-32` is two partial slots |
+
+Template residue i is query residue i unless the job says otherwise. A job file carries all three, and the mappings
+a flag cannot, in a `nucleo` block:
+
+```json
+"nucleo": {
+  "secondaryStructure": "(((((..[[[[.))))).....]]]]..",
+  "contacts": [{"residue1": ["A", 1], "residue2": ["A", 28], "weight": -1}],
+  "contactMatrix": {"contactMap": [...], "contactMapMask": [...]},
+  "templates": [{"path": "t.cif", "chain": "X", "residueOffset": -100, "ranges": [[1, 16]]},
+                {"text": "ATOM ...", "chainMap": {"A": "X"}, "residueMap": {"A": {"1": 101, "2": 103}}}]
+}
+```
+
+`secondaryStructure` is one string, a list with a string a chain, or a map by chain (`"A"`, `0` or `"chain_0"`).
+`contactMatrix` is the whole map, tokens x tokens, symmetric and empty on its diagonal. The matrix is read first, the
+listed contacts next and the secondary structure last, so a base pair wins its pair. A malformed structure (an
+unbalanced or unknown character, a wrong length), a contact of a residue with itself, a weight that is not finite, a
+fifth template and a template that maps no residue are refused, as are any of these under another model and a bundle
+converted without the two conditioning modules.
+
+    ./cf-af3 --model=nucleo1 --weights=<dir> --sequence=GGCGUACUGCCGUGGAAACACGGCAGUACGCC --kinds=rna \
+        '--ss=((((((((((((((....))))))))))))))' --template=hairpin.pdb:A
 
 ### Ligand and residue definitions (the CCD)
 

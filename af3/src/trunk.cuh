@@ -798,6 +798,7 @@ inline void freeTrunk(Trunk& t) {
 }
 
 template <class T> void templateEmbedding(Trunk& t, float* pairOut);     // adds its output into pairOut
+template <class T> void rnaTemplateEmbedding(Trunk& t);                  // nucleo1's, into t.pair
 __global__ void onehotK(const int* idx, float* out, int n, int classes) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)n * classes) return;
@@ -1045,6 +1046,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
   onSeam("z_init_generic", t.pair, pairs * C);
   if (shortPair(pairs, C)) releaseScratch({ "emb.prevln", "emb.prevproj", "p16." });   // (not held into the template stack)
   templateEmbedding<T>(t, t.pair);     // its projection accumulated into the pair (it reads the pair first)
+  rnaTemplateEmbedding<T>(t);
   onSeam("z_after_template", t.pair, pairs * C);
   // msa and single
   auto buildSingle = [&]() {
@@ -1367,6 +1369,62 @@ void templateEmbedding(Trunk& t, float* out) {
   }
   if (tight) releaseScratch({ "p16." });     // (not held into the next pass's template stack, which binds there)
   if (giveBack) { mg::release({ "sh.tz", "sh.bg", "sh.biasg" }); if (zTBytes) t.zTS = &mg::shared("sh.zT", zTBytes); }
+}
+
+// ---------------------------------------------------------------- nucleo1's RnaTemplateEmbedder
+// Nucleo's template embedder (nucleo/model/modules/conditioning.py, empty_returns_zero): for each slot of C1'
+// distances (cpp/featurise/nucleo_cond.h: the distance, and its bin + 1)
+//   act = sRow(target_feat)[i] + sCol(target_feat)[j] + z + distance * linearDRaw + linearD[bin]
+// through two pair-track blocks and a LayerNorm; the slots' mean (no relu, and the slots given, not four) projected
+// into the pair. The pair is read as it stands, with no LayerNorm. No slot: nothing is added, and nothing is made.
+// Every input is the job's own device copy, read afresh each pass: nothing is kept for a resident server's next job.
+template <class PT>
+__global__ void rnaTemplateActK(float* act, const float* pair, const float* row, const float* col, const float* dist, const float* bin,
+                                const float* linearD, const float* linearDRaw, int n, int C) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)n * n * C) return;
+  const int c = (int)(t % C); const size_t ij = t / C; const int i = (int)(ij / n), j = (int)(ij % n), b = (int)bin[ij];
+  float v = row[(size_t)i * C + c] + col[(size_t)j * C + c] + pairLd<PT>(pair, t) + dist[ij] * linearDRaw[c];
+  if (b > 0) { v += linearD[(size_t)(b - 1) * C + c]; }
+  act[t] = v;
+}
+template <class T>
+void rnaTemplateEmbedding(Trunk& t) {
+  const std::string P = "trunk.rnaTemplate.";
+  const int slots = M.has("batch.rnaTemplates") ? (int)M.meta("batch.rnaTemplates") : 0;
+  if (!slots) return;
+  if (!M.has(P + "channels")) { fprintf(stderr, "this model bundle has no template embedder and cannot accept template slots\n"); lfExit(1); }
+  if (sharded(t)) { fprintf(stderr, "Nucleo's RNA templates have no several-GPU form\n"); lfExit(1); }
+  const int n = t.n, C = t.C; const size_t pairs = (size_t)n * n, elems = pairs * C;
+  const int bins = (int)M.meta(P + "bins"), nb = (int)M.meta(P + "blockCount");
+  if ((int)M.meta(P + "channels") != C || lenW(P + "sRow") != (size_t)t.F * C || lenW(P + "linearD") != (size_t)bins * C) {
+    fprintf(stderr, "the RNA template embedder is not %d -> %d channels over %d bins\n", t.F, C, bins); lfExit(1);
+  }
+  const bool tight = shortPair(pairs, C);
+  float* rc = scratch<float>("nucleo.trc", 2 * (size_t)n * C); float* row = rc, *col = rc + (size_t)n * C;
+  linear<float, float>(t.targetFeat, row, n, t.F, C, P + "sRow");
+  linear<float, float>(t.targetFeat, col, n, t.F, C, P + "sCol");
+  float* act = scratch<float>("nucleo.tact", elems);
+  float* summed = slots == 1 ? act : scratch<float>("nucleo.tsum", elems);
+  if (slots != 1) CK(cudaMemsetAsync(summed, 0, elems * 4, STREAM));
+  for (int k = 0; k < slots; ++k) {
+    const std::string S = "batch.rnaTemplate." + std::to_string(k);
+    if (M.len(S + ".distance") != pairs || M.len(S + ".bin") != pairs) {
+      fprintf(stderr, "%s: %zu distances and %zu bins, not %zu pairs\n", S.c_str(), M.len(S + ".distance"), M.len(S + ".bin"), pairs); lfExit(1);
+    }
+    WITH_PT(t.p16, rnaTemplateActK<PT><<<blocks(elems), 256, 0, STREAM>>>(act, t.pair, row, col, Fdev(S + ".distance"), Fdev(S + ".bin"),
+                                                                        W(P + "linearD"), W(P + "linearDRaw"), n, C));
+    for (int b = 0; b < nb; ++b) {
+      const std::string B = P + "blocks." + std::to_string(b);
+      const int factor = (int)(lenW(B + ".pairTransition.transition1") / ((size_t)C * C * 2));
+      pairUpdates<T>(act, t.pairMask, n, C, B, t.swap, t.divide, factor, tight);
+    }
+    layerNorm2<float, float>(act, act, pairs, C, P + "outputLayerNormScale", P + "outputLayerNormOffset");
+    if (slots != 1) addScaledK<<<blocks((elems & 3) == 0 ? (elems >> 2) : elems), 256, 0, STREAM>>>(summed, act, 1.f, elems);
+  }
+  if (slots != 1) scaleK<<<blocks((elems & 3) == 0 ? (elems >> 2) : elems), 256, 0, STREAM>>>(summed, 1.f / slots, elems);
+  linearIntoPair<float>(summed, t.pair, t.p16, 0, pairs, C, C, P + "outputLinear");
+  if (tight) releaseScratch({ "nucleo.t", "tri.", "trib.", "grid.", "tr.", "p16." });
 }
 
 // ---------------------------------------------------------------- MSA stack
@@ -2783,6 +2841,64 @@ inline std::vector<float> contactProbabilitiesSharded(Trunk& t) {
   return out;
 }
 
+// ---------------------------------------------------------------- nucleo1's ContactMapModule
+// Nucleo's contact-map module (nucleo/model/modules/conditioning.py), after the MSA stack and before the pairformer.
+// The signed map (cpp/featurise/nucleo_cond.h: > 0 in contact, < 0 apart, 0 neither, and the mask of the pairs that
+// say anything) as five features a pair - [in contact, apart, neither, the value, known] - then
+//   z_in = linZIn(LN(z)) + linS1(target_feat)[i] + linS2(target_feat)[j] + linContact(features),  s_in = LN(s)
+// through four pairformer blocks of the trunk's own shape, and z += finalZ(LN(z_out)), s += finalS(LN(s_out)).
+// No map: nothing is added and nothing is made. The map is the job's own device copy, read afresh each pass.
+__global__ void contactMapInK(float* z, const float* map, const float* mask, const float* w, const float* row, const float* col, int n, int C) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)n * n * C) return;
+  const int c = (int)(t % C); const size_t ij = t / C; const int i = (int)(ij / n), j = (int)(ij % n);
+  const float m = mask[ij] > 0.f ? 1.f : 0.f, v = m > 0.f ? map[ij] : 0.f;
+  const float f = (v > 0.f ? w[c] : 0.f) + (v < 0.f ? w[C + c] : 0.f) + (v == 0.f && m > 0.f ? w[2 * C + c] : 0.f) + v * w[3 * C + c] + m * w[4 * C + c];
+  z[t] = z[t] + row[(size_t)i * C + c] + col[(size_t)j * C + c] + f;
+}
+template <class T>
+void contactMapModule(Trunk& t) {
+  if (!M.has("batch.contactMap")) return;
+  const std::string P = "trunk.contactMap.";
+  if (!M.has(P + "blockCount")) {
+    fprintf(stderr, "this model bundle has no contact_map_module and cannot accept secondary structure or contact constraints\n"); lfExit(1);
+  }
+  if (sharded(t)) { fprintf(stderr, "Nucleo's contact map has no several-GPU form\n"); lfExit(1); }
+  const int n = t.n, C = t.C, Cs = t.Cs; const size_t pairs = (size_t)n * n, elems = pairs * C;
+  if (M.len("batch.contactMap") != pairs || M.len("batch.contactMapMask") != pairs) {
+    fprintf(stderr, "contactMap/contactMapMask have %zu/%zu entries; expected %zu\n", M.len("batch.contactMap"), M.len("batch.contactMapMask"), pairs); lfExit(1);
+  }
+  if (lenW(P + "linContact") != (size_t)5 * C || lenW(P + "linS1") != (size_t)t.F * C || lenW(P + "finalS") != (size_t)Cs * Cs) {
+    fprintf(stderr, "the contact-map module is not 5 and %d features into %d and %d channels\n", t.F, C, Cs); lfExit(1);
+  }
+  const bool tight = shortPair(pairs, C);
+  const size_t per = std::max<size_t>(1, std::min(pairs, CHUNK / C));
+  T* ln = scratch<T>("nucleo.cln", per * C);
+  float* z = scratch<float>("nucleo.cz", elems);
+  float* s = scratch<float>("nucleo.cs", (size_t)n * Cs);
+  float* rc = scratch<float>("nucleo.crc", 2 * (size_t)n * C);
+  for (size_t r0 = 0; r0 < pairs; r0 += per) {
+    const size_t r = std::min(per, pairs - r0);
+    layerNormPairRows<T>(t.pair, t.p16, r0, ln, r, C, P + "lnZInScale", P + "lnZInOffset");
+    linear<T, float>(ln, z + r0 * C, r, C, C, P + "linZIn");
+  }
+  linear<float, float>(t.targetFeat, rc, n, t.F, C, P + "linS1");
+  linear<float, float>(t.targetFeat, rc + (size_t)n * C, n, t.F, C, P + "linS2");
+  contactMapInK<<<blocks(elems), 256, 0, STREAM>>>(z, Fdev("batch.contactMap"), Fdev("batch.contactMapMask"), W(P + "linContact"), rc,
+                                                 rc + (size_t)n * C, n, C);
+  layerNorm2<float, float>(t.single, s, n, Cs, P + "lnSScale", P + "lnSOffset");
+  for (int b = 0; b < (int)M.meta(P + "blockCount"); ++b)
+    pairformerBlockAt<T>(z, s, t.pairMask, t.seqMask, n, C, Cs, P + "blocks." + std::to_string(b), t.swap, t.divide);
+  for (size_t r0 = 0; r0 < pairs; r0 += per) {
+    const size_t r = std::min(per, pairs - r0);
+    layerNorm2<float, T>(z + r0 * C, ln, r, C, P + "lnZOutScale", P + "lnZOutOffset");
+    linearIntoPair<T>(ln, t.pair, t.p16, r0, r, C, C, P + "finalZ");
+  }
+  layerNorm2<float, float>(s, s, n, Cs, P + "lnSOutScale", P + "lnSOutOffset");
+  linear<float, float>(s, t.single, n, Cs, Cs, P + "finalS", false, 1.f);
+  if (tight) releaseScratch({ "nucleo.c", "tri.", "trib.", "grid.", "tr.", "st.", "p16." });
+}
+
 // The whole trunk pass. `onSeam(name, ptr, n)` sees the oracle's seams.
 template <class T>
 void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size_t)>& onSeam) {
@@ -2848,6 +2964,9 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   memReport("  trunk: MSA stack");
   if (tight) releaseScratch({ "msaatt.", "opm.", "gopm.", "trunk.zBeforeMsa", "trib." });
   onSeam("z_after_msa", t.pair, pairs * t.C);
+  contactMapModule<T>(t);
+  onSeam("z_after_contact", t.pair, pairs * t.C);
+  onSeam("s_after_contact", t.single, (size_t)t.n * t.Cs);
   int blocks_ = 0; while (M.has("trunk.pairformerBlocks." + std::to_string(blocks_) + ".singleChannels")) ++blocks_;
   int mixer = 0; while (M.has("trunk.pairMixerBlocks." + std::to_string(mixer) + ".singleChannels")) ++mixer;
   if (!mixer) onSeam("trunk_in_single", t.single, (size_t)t.n * t.Cs);    // (Mol-1's is after its PairMixer, as the reference taps it)

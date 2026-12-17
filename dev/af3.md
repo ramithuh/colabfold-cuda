@@ -2419,15 +2419,19 @@ column on protenix2 (`cpp/featurise/variants.h`) and no new kernel. What differs
 - **N and DN are represented by C1'** (`nucleicUnknownRepC1`), and the summary adds **`ptm_rna`** (`rnaPtm`): the pTM
   over the RNA tokens at US-align's RNA d0 (`ptm.h d0Rna`), one more `tmChainK` launch in the confidence head. A fold
   split over several cards (`--gpus`) does not report it.
-- **The unconditioned model only.** Its RnaTemplateEmbedder returns zero with no template (`empty_returns_zero`) and
-  its ContactMapModule and ChemicalMappingHead are skipped with no map, so the blob carries none of them, no template
-  slot is built (`noTemplateEmbedder`: `template.passes 0`) and a template is refused. Conditioning (RNA templates,
-  contact and chemical maps) is a featuriser, three modules and an oracle of its own: not here.
+- **Conditioned on a secondary structure, signed contacts and RNA templates** (`rnaTemplateEmbedder`,
+  `contactMapModule`; [below](#nucleos-conditioning-2026-12-17)), and unconditioned exactly as before: its
+  RnaTemplateEmbedder returns zero with no template (`empty_returns_zero`) and its ContactMapModule is skipped with no
+  map, so with neither the trunk runs neither and no AF3 template slot is built (`template.passes 0`). A protein
+  template is refused. Its ChemicalMappingHead (which reaches no coordinate and no confidence) is not ported.
 
-The blob is not published: converted from the checkpoint with the converter of LocalFold's JavaScript port (loaded
+The blob is not published: converted from the checkpoint with colabfold-js's `tools/convert_nucleo_blob.py` (loaded
 `weights_only`, refusing a config without `empty_returns_zero` and any tensor it cannot place). Of 4,712 tensors
-(399.7 M values) 4,083 are read (368.1 M, 361 records) and 629 skipped by name (31.6 M: the three conditioning modules,
-the atom-template inputs and the distogram's bin edges), none unaccounted; float32 only, 1,013,276,471 bytes.
+(399.7 M values) 4,446 are read (386.9 M, 484 records) and 266 skipped by name (12.7 M: the chemical-mapping head, nine
+tensors of the template embedder its forward never reads, the atom-template inputs and the distogram's bin edges),
+none unaccounted; float32 only, 1,076,861,530 bytes. A blob converted without the two conditioning modules (4,083
+read, 361 records, 1,013,276,471 bytes) folds an unconditioned job to the same bytes, and refuses a job that asks for
+either ("this model bundle has no contact_map_module ...", "... no template embedder ...").
 
 Against Nucleo in PyTorch float32 on a GB10 (sm_121, CUDA 13.0), four cases - a 32-nt hairpin, the same with a 7-row
 alignment, an RNA homodimer with two Mg, a protein with an RNA - `--exact`, one pass, on the oracle's own noise: every
@@ -2446,3 +2450,65 @@ The default path (f16, the pair in bf16) reads the 10-pass pair 9-11e-2 off and 
 (The noise is each side's own, so a fold is held to the other's spread, not to its atoms; the protein-RNA case is a
 low-confidence one, pLDDT 63, on both.) On one resident server, hairpin, homodimer, hairpin again at one seed: each
 its cold fold byte for byte. `cpp/featurise/nucleo1_test.py` holds the featuriser's five differences without weights.
+
+### Nucleo's conditioning (2026-12-17)
+
+Two modules of the trunk and their featuriser (`cpp/featurise/nucleo_cond.h`, the twin of colabfold-js's
+`constraints.js` and `rna-template.js`; `af3/README.md` has the flags and the job's `nucleo` block). No new kernel:
+
+- **RnaTemplateEmbedder** (`rnaTemplateEmbedding`, where AF3's template stack would run). A slot is a file's C1'
+  atoms as tokens x tokens distances and their bin of 39 (3.25-52 A, both ends open; a token with no atom has neither).
+  `act = sRow(target_feat)[i] + sCol(target_feat)[j] + z + distance * linearDRaw + linearD[bin]`, two pair-track
+  blocks (`pairUpdates`), a LayerNorm, the MEAN over the slots given (no relu, no division by four), one linear into
+  the pair. The pair is read with no LayerNorm.
+- **ContactMapModule** (`contactMapModule`, after the MSA stack). The signed map as five features a pair - in
+  contact, apart, neither, the value, known - then `z_in = linZIn(LN(z)) + linS1(target_feat)[i] +
+  linS2(target_feat)[j] + linContact(features)` and `s_in = LN(s)` through four pairformer blocks
+  (`pairformerBlockAt`), and `z += finalZ(LN(z_out))`, `s += finalS(LN(s_out))`.
+
+Both run on every pass and read the job's own tensors each time: nothing is cached, so a resident server has nothing
+to forget. Neither has a several-GPU form (refused under `--gpus`).
+
+Against Nucleo in PyTorch float32 on the GB10, `--exact`, one pass, six cases on a 32-nt hairpin (and a 28-nt
+pseudoknot): a structure; a pseudoknot with an apart and a neither contact; a full template; two half templates in
+two slots; structure, contacts and template together; nothing.
+
+| seam, relRMS | structure | pseudoknot | template | 2 half slots | all three | nothing |
+|---|---:|---:|---:|---:|---:|---:|
+| z_after_template | 7.5e-8 | 7.2e-8 | 1.5e-7 | 1.0e-7 | 1.5e-7 | 7.1e-8 |
+| z_after_contact | 1.3e-7 | 1.3e-7 | 2.0e-7 | 1.6e-7 | 2.0e-7 | 1.3e-7 |
+| s_after_contact | 9.0e-8 | 8.5e-8 | 8.2e-8 | 8.4e-8 | 8.9e-8 | 8.4e-8 |
+| trunk pair / single | 5.3e-7 / 1.3e-7 | 5.3e-7 / 1.4e-7 | 5.2e-7 / 1.5e-7 | 5.1e-7 / 1.4e-7 | 5.0e-7 / 1.3e-7 | 5.3e-7 / 1.5e-7 |
+| denoiser | 5.8e-6 | 8.7e-6 | 5.2e-6 | 4.1e-6 | 3.3e-6 | 7.2e-6 |
+| PAE / PDE | 4.9e-7 / 6.2e-7 | 3.5e-7 / 3.8e-7 | 4.2e-7 / 5.0e-7 | 4.1e-7 / 5.7e-7 | 4.1e-7 / 5.1e-7 | 4.4e-7 / 5.3e-7 |
+
+pTM and ptm_rna are the oracle's to six decimals on all six. 🔴 The three template columns are against PyTorch with
+`torch.cdist` computed as the plain difference. As upstream calls it, past 25 points torch takes
+`|a|^2 + |b|^2 - 2ab`, which is 1.5e-5 off on these distances (0.008 A at worst, and not zero on the diagonal), and
+the same seams read 4.1e-6 to 6.6e-6 (trunk pair 2.4e-6 to 8.7e-6): the reference's rounding, not this port's - the
+featuriser's distances are colabfold-js's to the bit. With nothing asked the conditioned blob and the unconditioned
+one give the same seams and the same file. After 10 passes: single 1.4-1.9e-7, pair 5e-7 (1.6-2.4e-6 with a template,
+upstream's cdist).
+
+What it does to a fold, 10 passes, 200 steps, seeds 1-3, the default path (a pair is counted when its C1' atoms are
+8.5-13 A apart):
+
+| | asked for | got |
+|---|---|---|
+| a switch, `GGCGCGAAAAAUCGCGCCAAAAGGCGCGA`: the middle strand pairs the 5' arm (A) or the 3' arm (B) | `--ss` A | stem A 7/7 on every seed |
+| | `--ss` B | stem B 7/7, stem A 0/7 on every seed; C1' RMSD between the A and B folds 16.9-18.7 A |
+| | nothing | stem A 7/7 (the model's own choice) |
+| a sequence that is no hairpin, `GCGAAACGCAAUGCUUAGCGAAACGCAAUGCU` | the hairpin's C1' template | C1' RMSD to the template 3.1-3.7 A; 12.8-13.2 A without |
+| the pseudoknot | its structure | both stems, 5/5 and 4/4 - as with nothing asked |
+| | stem 1, and stem 2's four pairs APART (-1) | both stems still: Nucleo did not break a stem it wants for four apart contacts |
+
+So a structure and a template steer the fold; the pseudoknot shows nothing either way (it folds unasked), and the one
+negative-contact test did not move it - the module is the reference's to 1.3e-7 with an apart contact in the map, so
+that is the model. A fold of 28-32 nt is 690-745 ms conditioned or not (`--exact` 1.43-1.54 s; PyTorch 4.3-4.8 s),
+the two modules about 1% of it. The default path's folds sit in PyTorch's own seed-to-seed spread (C1' RMSD to
+PyTorch's 0.35-3.4 A against 0.43-2.3 A; ptm_rna within 0.04).
+
+On one resident server, one seed - nothing, all three, the pseudoknot, nothing, all three: each fold's PDB and scores
+are its fresh-process fold's byte for byte, and the repeats each other's. `cpp/featurise/nucleo_cond_test.py` holds
+the featuriser (fourteen tests: every bracket, pseudoknots, `:` / `&`, the refusals, signed contacts and the matrix,
+C1' / C1* from PDB and mmCIF, partial and several slots, the residue maps) without weights.
