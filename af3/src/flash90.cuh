@@ -5931,10 +5931,67 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       __half2 peaks2 = __float2half2_rn(-65504.f), thresh2 = __float2half2_rn(-65504.f);
       __half2 peaks3 = __float2half2_rn(-65504.f), thresh3 = __float2half2_rn(-65504.f);
       uint32_t bFold0 = 0u, bFold1 = 0u, bFold2 = 0u, bFold3 = 0u, ovfPack = 0u;
-      if constexpr (SPLIT && !ROW_HEADS) {
-        // BS16h (8-word half-hold + mov.b32 + full carry/next PV+QK overlap, DEPBAR 36, 0 C751x on SPLIT=true 1000)
-        uint32_t biasLo[8], carry[16], next[16];
-        auto loadBiasHi = [&](int tq, int t, int s, uint32_t (&S)[16], auto widthTag, auto lastTag) __attribute__((always_inline)) {
+      if constexpr (BS16_INTERLEAVE && P8 && LAST == 64) {
+        // F16-9b: Zero-bubble bit-exact QK_{r+1} -> PV_r software pipeline (KB=12, 0 mid-step wgWait0, 0 spills, 0 C751x).
+        // Overlaps all 4 softmaxOnly(0..3) + fillBias(carry/next) + next-tile loadBiasBS with TC (DEPBAR 32: le1=28, le0=4).
+        static_assert(NST == 2, "F16-9b runStep4P assumes NST == 2");
+        constexpr int KB = 12;
+        auto softmaxOnly_BS = [&](int r, uint32_t (&S)[16], PVAcc<true>& acc,
+                                  __half2& threshold, uint32_t& bFold, uint32_t& ovfP,
+                                  auto firstTag, auto widthTag) __attribute__((always_inline)) {
+          constexpr bool IS_FIRST = decltype(firstTag)::value;
+          constexpr int N = decltype(widthTag)::value;
+          __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
+#pragma unroll
+          for (int nb = 1; nb < N / 8; ++nb) { x0 = __hmax2_nan(x0, asH2(S[2 * nb])); x1 = __hmax2_nan(x1, asH2(S[2 * nb + 1])); }
+          if (IS_FIRST || __any_sync(~0u, __hgtu2_mask(x0, __low2half2(threshold)) | __hgtu2_mask(x1, __high2half2(threshold)))) {
+            __half2 both = __hmax2_nan(__lows2half2(x0, x1), __highs2half2(x0, x1));
+            both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 1));
+            both = __hmax2_nan(both, __shfl_xor_sync(~0u, both, 2));
+            const float thOff = (FZ ? true : p.use195) ? 8.5f : 4.5f;
+            const __half2 kOff = __float2half2_rn(thOff + 1.f), kLow = __float2half2_rn(-1025.f);
+            __half2 cOld = kLow;
+            if constexpr (!IS_FIRST) { cOld = __hsub2(threshold, kOff); both = __hmax2_nan(both, cOld); }
+            const float2 nf = __half22float2(both);
+            if ((nf.x != -INFINITY) && !(nf.x >= -1024.f && nf.x <= 1000.f)) ovfP |= (1u << (2 * r));
+            if ((nf.y != -INFINITY) && !(nf.y >= -1024.f && nf.y <= 1000.f)) ovfP |= (2u << (2 * r));
+            const __half2 cNew = __floats2half2_rn(ceilf(nf.x), ceilf(nf.y));
+            if constexpr (!IS_FIRST) {
+              uint32_t sc;
+              asm("fma.rn.relu.f16x2 %0, %1, %2, %3;" : "=r"(sc)
+                  : "r"(asU32(__hsub2(__hmax2(cOld, kLow), __hmax2(cNew, kLow)))), "r"(0x00400040u), "r"(0x06400640u));
+              asm("shf.l.clamp.b32 %0, 0, %1, 4;" : "=r"(sc) : "r"(sc));
+              const __half2 sch = __hmul2(asH2(sc), asH2(0x14001400u));
+              acc.scaleH(__low2half2(sch), __high2half2(sch));
+            }
+            threshold = __hadd2(cNew, kOff);
+            bFold = foldB192s<P6>(asU32(__hmax2(cNew, kLow)));
+          }
+          const uint32_t b0 = asU32(__low2half2(asH2(bFold)));
+          const uint32_t b1 = asU32(__high2half2(asH2(bFold)));
+#pragma unroll
+          for (int kk = 0; kk < N / 16; ++kk) {
+            S[4 * kk + 0] = ex2h2Fold192s<P6>(S[4 * kk + 0], b0);
+            S[4 * kk + 2] = ex2h2Fold192s<P6>(S[4 * kk + 2], b0);
+            S[4 * kk + 1] = ex2h2Fold192s<P6>(S[4 * kk + 1], b1);
+            S[4 * kk + 3] = ex2h2Fold192s<P6>(S[4 * kk + 3], b1);
+          }
+        };
+        auto issuePV_BS = [&](int r, int s, uint32_t (&S)[16], PVAcc<true>& acc, auto widthTag) __attribute__((always_inline)) {
+          constexpr int N = decltype(widthTag)::value;
+          constexpr uint32_t VD_DN = (64u << 16) - 64u, VD_RDN = 0u - startStepR;
+          const uint32_t vMin = (startBaseBs + (uint32_t)s * startStepS - 3u * VD_RDN - 3u * VD_DN) & 0x3fffffffu;
+          const uint64_t vdMin = (2ull << 62) | (32ull << 32) | (uint64_t)vMin;
+          fenceR(S); acc.fence();
+          wgFence();
+#pragma unroll
+          for (int kk = 0; kk < N / 16; ++kk) {
+            const uint64_t vd = vdMin + (uint64_t)((uint32_t)(3 - r) * VD_RDN + (uint32_t)(3 - kk) * VD_DN);
+            acc.mma(S + 4 * kk, vd);
+          }
+          wgCommit();
+        };
+        auto loadBiasHiK = [&](int tq, int t, int s, uint32_t (&S)[16], auto widthTag, auto lastTag) __attribute__((always_inline)) {
           constexpr int N = decltype(widthTag)::value;
           constexpr bool IS_LAST = decltype(lastTag)::value;
           const uint32_t bStg = (uint32_t)s * STG + (uint32_t)tq * BIAS_B;
@@ -5943,12 +6000,11 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             S[off] = r4[0]; S[off + 1] = r4[1]; S[off + 2] = r4[2]; S[off + 3] = r4[3];
           };
           const uint32_t b0Addr = bBase0 + bStg;
-          if constexpr (N >= 48) { uint32_t a; if constexpr (BT) a = b0Addr + 4096u; else asm volatile("xor.b32 %0, %1, 64;" : "=r"(a) : "r"(b0Addr)); loadB(8, a); }
           if constexpr (N >= 64) { uint32_t a; if constexpr (BT) a = b0Addr + 6144u; else asm volatile("xor.b32 %0, %1, 96;" : "=r"(a) : "r"(b0Addr)); loadB(12, a); }
           if constexpr (IS_LAST) {
             const int baseJ = t * BK + 2 * tig;
 #pragma unroll
-            for (int nb = (N / 8 - 2 >= 4 ? N / 8 - 2 : 4); nb < N / 8; ++nb) {
+            for (int nb = (N / 8 - 2 >= KB / 2 ? N / 8 - 2 : KB / 2); nb < N / 8; ++nb) {
               const int j = baseJ + nb * 8;
               if (j + 1 >= n) {
                 if (j >= n) { S[2 * nb] = 0xfc00fc00u; S[2 * nb + 1] = 0xfc00fc00u; }
@@ -5956,33 +6012,131 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
               }
             }
 #pragma unroll
-            for (int ix = N / 4; ix < 16; ++ix) S[ix] = 0xfc00fc00u;
+            for (int ix = (N / 4 > KB ? N / 4 : KB); ix < 16; ++ix) S[ix] = 0xfc00fc00u;
+          }
+        };
+        uint32_t biasLo[KB], carry[16], next[16];
+        auto fillBias = [&](int t, int s, uint32_t (&dst)[16], auto curW, auto curLast) __attribute__((always_inline)) {
+#pragma unroll
+          for (int i = 0; i < KB; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(dst[i]) : "r"(biasLo[i]));
+          loadBiasHiK(bIdx, t, s, dst, curW, curLast);
+        };
+        int curS = (int)(u % NST);
+        uint32_t curPh = (u / NST) & 1u;
+        barWait(full + curS, curPh);
+        loadBiasBS(bIdx, 0, curS, carry, W64, std::false_type{});
+#pragma unroll
+        for (int i = 0; i < KB; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(biasLo[i]) : "r"(carry[i]));
+        auto runStep4P = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
+          fillBias(t, curS, next, curW, curLast);
+          issueQK_BS(0, curS, carry);
+          issueQK_BS(1, curS, next);
+          asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+          fenceR(carry);
+          softmaxOnly_BS(0, carry, a0, thresh0, bFold0, ovfPack, firstTag, curW);
+          issuePV_BS(0, curS, carry, a0, curW);
+          asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+          fenceR(next);
+          softmaxOnly_BS(1, next, a1, thresh1, bFold1, ovfPack, firstTag, curW);
+          issuePV_BS(1, curS, next, a1, curW);
+          asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+          fenceR(carry); a0.fence();
+          fillBias(t, curS, carry, curW, curLast);
+          issueQK_BS(2, curS, carry);
+          asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+          fenceR(next); a1.fence();
+          fillBias(t, curS, next, curW, curLast);
+          issueQK_BS(3, curS, next);
+          asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+          fenceR(carry);
+          softmaxOnly_BS(2, carry, a2, thresh2, bFold2, ovfPack, firstTag, curW);
+          issuePV_BS(2, curS, carry, a2, curW);
+          asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+          fenceR(next);
+          if constexpr (!decltype(hasNext)::value) {
+            if (lane == 0) barArrive(qEmpty);
+          }
+          softmaxOnly_BS(3, next, a3, thresh3, bFold3, ovfPack, firstTag, curW);
+          issuePV_BS(3, curS, next, a3, curW);
+          asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
+          fenceR(carry); a2.fence();
+          if constexpr (decltype(hasNext)::value) {
+            const int nxtS = curS ^ 1;
+            const uint32_t nxtPh = curPh ^ (uint32_t)curS;
+            barWait(full + nxtS, nxtPh);
+            loadBiasBS(bIdx, t + 1, nxtS, carry, nxtW, nxtLast);
+#pragma unroll
+            for (int i = 0; i < KB; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(biasLo[i]) : "r"(carry[i]));
+            wgWait0(); fenceR(next); a3.fence();
+            if (lane == 0) barArrive(empty + curS);
+            curS = nxtS; curPh = nxtPh;
+          } else {
+            wgWait0(); fenceR(next); a3.fence();
+            if (lane == 0) barArrive(empty + curS);
+          }
+        };
+        runStep4P(0, std::true_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{}); ++u;
+#pragma unroll 1
+        for (int t = 1; t < tiles - 2; ++t, ++u)
+          runStep4P(t, std::false_type{}, W64, std::false_type{}, std::true_type{}, W64, std::false_type{});
+        runStep4P(tiles - 2, std::false_type{}, W64, std::false_type{}, std::true_type{}, WL, std::true_type{}); ++u;
+        runStep4P(tiles - 1, std::false_type{}, WL, std::true_type{}, std::false_type{}, WL, std::true_type{}); ++u;
+      } else if constexpr ((SPLIT && !ROW_HEADS) || (BS16_INTERLEAVE && !P8 && !SPLIT && ROW_HEADS && LAST == 48)) {
+        // BS16h + F16-9b: full 16-word bias hold (KBH=16, 0 extra bias LDSMs!) on !P8 !SPLIT ROW_HEADS LAST==48 (L=1200)
+        // and 8-word half-hold on SPLIT && !ROW_HEADS: carry/next PV_r || QK_{r+1} + PV_3 || loadBias(t+1) || QK_0(t+1) overlap (0 C751x).
+        constexpr int KBH = (!P8 && !SPLIT && ROW_HEADS && LAST == 48) ? 16 : 8;
+        uint32_t biasLo[KBH], carry[16], next[16];
+        auto loadBiasHi = [&](int tq, int t, int s, uint32_t (&S)[16], auto widthTag, auto lastTag) __attribute__((always_inline)) {
+          if constexpr (KBH < 16) {
+            constexpr int N = decltype(widthTag)::value;
+            constexpr bool IS_LAST = decltype(lastTag)::value;
+            const uint32_t bStg = (uint32_t)s * STG + (uint32_t)tq * BIAS_B;
+            auto loadB = [&](int off, uint32_t addr) __attribute__((always_inline)) {
+              uint32_t r4[4]; if constexpr (BT) ldsm4xT(r4, addr); else ldsm4x(r4, addr);
+              S[off] = r4[0]; S[off + 1] = r4[1]; S[off + 2] = r4[2]; S[off + 3] = r4[3];
+            };
+            const uint32_t b0Addr = bBase0 + bStg;
+            if constexpr (N >= 48) { uint32_t a; if constexpr (BT) a = b0Addr + 4096u; else asm volatile("xor.b32 %0, %1, 64;" : "=r"(a) : "r"(b0Addr)); loadB(8, a); }
+            if constexpr (N >= 64) { uint32_t a; if constexpr (BT) a = b0Addr + 6144u; else asm volatile("xor.b32 %0, %1, 96;" : "=r"(a) : "r"(b0Addr)); loadB(12, a); }
+            if constexpr (IS_LAST) {
+              const int baseJ = t * BK + 2 * tig;
+#pragma unroll
+              for (int nb = (N / 8 - 2 >= 4 ? N / 8 - 2 : 4); nb < N / 8; ++nb) {
+                const int j = baseJ + nb * 8;
+                if (j + 1 >= n) {
+                  if (j >= n) { S[2 * nb] = 0xfc00fc00u; S[2 * nb + 1] = 0xfc00fc00u; }
+                  else { S[2 * nb] = (S[2 * nb] & 0xffffu) | 0xfc000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xffffu) | 0xfc000000u; }
+                }
+              }
+#pragma unroll
+              for (int ix = N / 4; ix < 16; ++ix) S[ix] = 0xfc00fc00u;
+            }
           }
         };
         int curS = (int)(u % NST); uint32_t curPh = (u / NST) & 1u;
         barWait(full + curS, curPh);
-        loadBiasBS(wgU, 0, curS, carry, W64, std::false_type{});
+        loadBiasBS(bIdx, 0, curS, carry, W64, std::false_type{});
 #pragma unroll
-        for (int i = 0; i < 8; ++i) biasLo[i] = carry[i];
+        for (int i = 0; i < KBH; ++i) biasLo[i] = carry[i];
         issueQK_BS(0, curS, carry);
         wgWait0(); fenceR(carry);
         auto runStep4H = [&](int t, auto firstTag, auto curW, auto curLast, auto hasNext, auto nxtW, auto nxtLast) __attribute__((always_inline)) {
           softmaxPV_BS(0, curS, carry, a0, peaks0, thresh0, bFold0, ovfPack, firstTag, curW);
 #pragma unroll
-          for (int i = 0; i < 8; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(next[i]) : "r"(biasLo[i]));
-          loadBiasHi(wgU, t, curS, next, curW, curLast);
+          for (int i = 0; i < KBH; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(next[i]) : "r"(biasLo[i]));
+          loadBiasHi(bIdx, t, curS, next, curW, curLast);
           issueQK_BS(1, curS, next);
           wgWait0(); fenceR(carry); fenceR(next); a0.fence();
           softmaxPV_BS(1, curS, next, a1, peaks1, thresh1, bFold1, ovfPack, firstTag, curW);
 #pragma unroll
-          for (int i = 0; i < 8; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(carry[i]) : "r"(biasLo[i]));
-          loadBiasHi(wgU, t, curS, carry, curW, curLast);
+          for (int i = 0; i < KBH; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(carry[i]) : "r"(biasLo[i]));
+          loadBiasHi(bIdx, t, curS, carry, curW, curLast);
           issueQK_BS(2, curS, carry);
           wgWait0(); fenceR(next); fenceR(carry); a1.fence();
           softmaxPV_BS(2, curS, carry, a2, peaks2, thresh2, bFold2, ovfPack, firstTag, curW);
 #pragma unroll
-          for (int i = 0; i < 8; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(next[i]) : "r"(biasLo[i]));
-          loadBiasHi(wgU, t, curS, next, curW, curLast);
+          for (int i = 0; i < KBH; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(next[i]) : "r"(biasLo[i]));
+          loadBiasHi(bIdx, t, curS, next, curW, curLast);
           issueQK_BS(3, curS, next);
           wgWait0(); fenceR(carry); fenceR(next); a2.fence();
           if constexpr (!decltype(hasNext)::value) {
@@ -5996,9 +6150,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             int nxtS = curS + 1; uint32_t nxtPh = curPh;
             if (nxtS == NST) { nxtS = 0; nxtPh ^= 1u; }
             barWait(full + nxtS, nxtPh);
-            loadBiasBS(wgU, t + 1, nxtS, carry, nxtW, nxtLast);
+            loadBiasBS(bIdx, t + 1, nxtS, carry, nxtW, nxtLast);
 #pragma unroll
-            for (int i = 0; i < 8; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(biasLo[i]) : "r"(carry[i]));
+            for (int i = 0; i < KBH; ++i) asm volatile("mov.b32 %0, %1;" : "=r"(biasLo[i]) : "r"(carry[i]));
             issueQK_BS(0, nxtS, carry);
             asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory");
             fenceR(next); a3.fence();
