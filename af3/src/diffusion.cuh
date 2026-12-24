@@ -4299,8 +4299,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         ADALN_E8 = 0.f;
         if (!up && dOn && fuseOn && I == 1536 && upsw90::use((int)krows, C, I)) {
           const int pm = upsw90::packMode8((int)krows, C, I, gated, true);
-          auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, pm);
-          upsw90::run(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale, true, pm);
+          const bool upH16 = !ADA_RAW && upsw90::haccOn((int)krows, C, I, pm);
+          const float wCapUp = upH16 ? upsw90::haccWCap(16.f) : 0.f;
+          auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, pm, wCapUp);
+          upsw90::run(tn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale, true, pm, upH16);
           upSw90Done = true;
         } else if (up && dOn && fuseOn && I == 1536 && upsw90::use((int)krows, C, I) && !(getenv("AF3_UPSW3") && !atoi(getenv("AF3_UPSW3")))) {
           auto wUp = upsw90::packUpW8(Wh(w1), C, I, 3);
@@ -4336,14 +4338,18 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
       if constexpr (std::is_same_v<T, half>) {
         if (nr8) {
           const int pm = upsw90::packMode8((int)krows, C, I, gated, !bfork);
+          const bool upH16 = !ADA_RAW && upsw90::haccOn((int)krows, C, I, pm);
+          const float wCapUp = upH16 ? upsw90::haccWCap(16.f) : 0.f;
           // (the forked form - DT_FORK is on only inside a capture - picks another pack of the same weight. A pack made inside a
           //  capture measures the weight's range with a sync, which a capture cannot do: make both packs on the eager step)
           if (!capturingNow()) {
             const int pmOther = upsw90::packMode8((int)krows, C, I, gated, bfork);
-            if (pmOther != pm) (void)upsw90::packUpW8(Wh(w1), C, I, 2, pmOther);
+            const bool upH16Other = !ADA_RAW && upsw90::haccOn((int)krows, C, I, pmOther);
+            if (pmOther != pm || upH16Other != upH16)
+              (void)upsw90::packUpW8(Wh(w1), C, I, 2, pmOther, upH16Other ? upsw90::haccWCap(16.f) : 0.f);
           }
-          auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, pm);
-          upsw90::run(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale, !bfork, pm);
+          auto wUp = upsw90::packUpW8(Wh(w1), C, I, 2, pm, wCapUp);
+          upsw90::run(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (16.f * wUp.second), downScale, !bfork, pm, upH16);
           up8 = upSw90Done = true;
         } else if (!up8 && !tok && C == 768 && I == 1536 &&
                    !(fp8TriHopper() && !(getenv("AF3_DOWN8") && !atoi(getenv("AF3_DOWN8")))) &&
