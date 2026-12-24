@@ -4034,7 +4034,7 @@ inline void launchCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int 
   p.pvOvf = fl90::pvOvfPtr();
 #endif
   p.mTiles = (T + 191) / 192; p.nTiles = Hd / 96; p.numTiles = p.mTiles * p.nTiles;
-  const bool useH = hacc && (scIn >= 1.f / 1024.f) && (scIn * scOut >= 1.f / 4096.f);
+  const bool useH = hacc && (scIn >= 1.f / 1024.f) && (scIn <= 1.f) && (scIn * scOut >= 1.f / 4096.f) && (scIn * scOut <= 1.f);
   if (ow256Takes(T, K, Hd, sms)) {                                         // (one round of 256 x 192 tiles)
     constexpr int smem256 = 4 * (256 + 192) * 128 + 256;
     makeMap2D128(&p.tmX, x8, T, K, 256, 128);
@@ -4119,7 +4119,7 @@ inline void launchCtE8_128x256(const uint8_t* x8, const uint8_t* w8, uint8_t* ou
   constexpr int smem = 4 * (128 + 256) * 128 + 256;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static const bool pdl8 = !(getenv("AF3_PDL8") && !atoi(getenv("AF3_PDL8")));
-  const bool useH = hacc && (scIn >= 1.f / 1024.f) && (scIn * scOut >= 1.f / 4096.f);
+  const bool useH = hacc && (scIn >= 1.f / 1024.f) && (scIn <= 1.f) && (scIn * scOut >= 1.f / 4096.f) && (scIn * scOut <= 1.f);
   int mw = 0, ms = 0, mp = 0;
   if (const int plan = up8MixPlan(T, K, Hd, sms, mw, ms, mp)) {
     constexpr int smemMix = 4 * (192 + 256) * 128 + 256;
