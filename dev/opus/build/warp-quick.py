@@ -2667,6 +2667,9 @@ def tok_expand(files, short=False, vt=False, r4=False, full=False):
             require(s.count("\n" + signature + " {") == 1 and "tok90R400_128ctaK<" not in fun,
                     "Expected the C209 single-instance 400-token kernel")
             src += block(s, "struct LayR400_128 {") + signature + ";\n"
+        if "tok90R400_128T_K" in fun:
+            ta, tb, _ = span(s, "tok90R400_128T_K")
+            src += block(s, "template <bool B8, bool QK8, bool T80>\nstruct LayR400_128T {") + s[ta:tb].rstrip() + ";\n"
         i, j, z = span(s, "tok90R3OneWaveK")
         src += s[i:j].rstrip() + ";\n"
         src += (
