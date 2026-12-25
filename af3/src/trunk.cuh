@@ -4,6 +4,7 @@
 #include "pairtrack.cuh"
 #include "sharded.cuh"
 #include "constraints.cuh"
+#include "nucleo_cdist.cuh"
 #include "../../cpp/featurise/msa_draw.h"
 
 // which rows a trunk pass reads (cpp/featurise/msa_draw.h, shared/af3/msa-draw.js): "slot", every fold's default -
@@ -798,7 +799,7 @@ inline void freeTrunk(Trunk& t) {
 }
 
 template <class T> void templateEmbedding(Trunk& t, float* pairOut);     // adds its output into pairOut
-template <class T> void rnaTemplateEmbedding(Trunk& t);                  // nucleo1's, into t.pair
+template <class T> void rnaTemplateEmbedding(Trunk& t, const std::function<void(const char*, const float*, size_t)>& onSeam);                  // nucleo1's, into t.pair
 __global__ void onehotK(const int* idx, float* out, int n, int classes) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)n * classes) return;
@@ -1046,7 +1047,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
   onSeam("z_init_generic", t.pair, pairs * C);
   if (shortPair(pairs, C)) releaseScratch({ "emb.prevln", "emb.prevproj", "p16." });   // (not held into the template stack)
   templateEmbedding<T>(t, t.pair);     // its projection accumulated into the pair (it reads the pair first)
-  rnaTemplateEmbedding<T>(t);
+  rnaTemplateEmbedding<T>(t, onSeam);
   onSeam("z_after_template", t.pair, pairs * C);
   // msa and single
   auto buildSingle = [&]() {
@@ -1372,8 +1373,8 @@ void templateEmbedding(Trunk& t, float* out) {
 }
 
 // ---------------------------------------------------------------- nucleo1's RnaTemplateEmbedder
-// Nucleo's template embedder (nucleo/model/modules/conditioning.py, empty_returns_zero): for each slot of C1'
-// distances (cpp/featurise/nucleo_cond.h: the distance, and its bin + 1)
+// Nucleo's template embedder (nucleo/model/modules/rna_template.py, empty_returns_zero): for each slot of C1'
+// distances and open bins (or the packed distance/bin fields of an older export)
 //   act = sRow(target_feat)[i] + sCol(target_feat)[j] + z + distance * linearDRaw + linearD[bin]
 // through two pair-track blocks and a LayerNorm; the slots' mean (no relu, and the slots given, not four) projected
 // into the pair. The pair is read as it stands, with no LayerNorm. No slot: nothing is added, and nothing is made.
@@ -1389,7 +1390,7 @@ __global__ void rnaTemplateActK(float* act, const float* pair, const float* row,
   act[t] = v;
 }
 template <class T>
-void rnaTemplateEmbedding(Trunk& t) {
+void rnaTemplateEmbedding(Trunk& t, const std::function<void(const char*, const float*, size_t)>& onSeam) {
   const std::string P = "trunk.rnaTemplate.";
   const int slots = M.has("batch.rnaTemplates") ? (int)M.meta("batch.rnaTemplates") : 0;
   if (slots <= 0) return;
@@ -1409,10 +1410,27 @@ void rnaTemplateEmbedding(Trunk& t) {
   if (slots != 1) CK(cudaMemsetAsync(summed, 0, elems * 4, STREAM));
   for (int k = 0; k < slots; ++k) {
     const std::string S = "batch.rnaTemplate." + std::to_string(k);
-    if (!M.has(S + ".distance") || !M.has(S + ".bin") || M.len(S + ".distance") != pairs || M.len(S + ".bin") != pairs) {
-      fprintf(stderr, "%s: missing or mismatched distance/bin tensors (expected %zu pairs)\n", S.c_str(), pairs); lfExit(1);
+    const float *dist, *bin;
+    if (M.has(S + ".coords") || M.has(S + ".mask")) {
+      if (!M.has(S + ".coords") || !M.has(S + ".mask") || M.len(S + ".coords") != (size_t)n * 3 || M.len(S + ".mask") != (size_t)n) {
+        fprintf(stderr, "%s: missing or mismatched coordinates/mask (expected %d tokens)\n", S.c_str(), n); lfExit(1);
+      }
+      float* rows = scratch<float>("nucleo.trows", 10 * (size_t)n);
+      float* d = scratch<float>("nucleo.tgeom", 2 * pairs); float* codes = d + pairs;
+      CB(nucleo::templateGeometry(H, STREAM, Fdev(S + ".coords"), Fdev(S + ".mask"), n, bins, rows, d, codes));
+      CK(cudaGetLastError());
+      dist = d; bin = codes;
+    } else {
+      if (!M.has(S + ".distance") || !M.has(S + ".bin") || M.len(S + ".distance") != pairs || M.len(S + ".bin") != pairs) {
+        fprintf(stderr, "%s: missing or mismatched distance/bin tensors (expected %zu pairs)\n", S.c_str(), pairs); lfExit(1);
+      }
+      dist = Fdev(S + ".distance"); bin = Fdev(S + ".bin");
     }
-    WITH_PT(t.p16, rnaTemplateActK<PT><<<blocks(elems), 256, 0, STREAM>>>(act, t.pair, row, col, Fdev(S + ".distance"), Fdev(S + ".bin"),
+    if (M.has("oracle.trunk.stages.target_feat")) {
+      onSeam(("rna_distance_" + std::to_string(k)).c_str(), dist, pairs);
+      onSeam(("rna_bin_" + std::to_string(k)).c_str(), bin, pairs);
+    }
+    WITH_PT(t.p16, rnaTemplateActK<PT><<<blocks(elems), 256, 0, STREAM>>>(act, t.pair, row, col, dist, bin,
                                                                         W(P + "linearD"), W(P + "linearDRaw"), n, C, bins));
     for (int b = 0; b < nb; ++b) {
       const std::string B = P + "blocks." + std::to_string(b);
