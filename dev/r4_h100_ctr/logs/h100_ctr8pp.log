@@ -1,0 +1,71 @@
+NVIDIA H100 80GB HBM3, 620.70.10, 81559 MiB, 700.00 W, 345 MHz
+Cuda compilation tools, release 13.0, V13.0.88
+Build cuda_13.0.r13.0/compiler.36424714_0
+=== R2-C2 Kill-Test: ctr8pp (L=200, C=128, ne=200, ld=208) vs stock tc8::contractK ===
+Device: NVIDIA H100 80GB HBM3 (sm_90, 132 SMs, L2=50.0 MB)
+Footprint: a=5.54 MB, b=5.54 MB (a+b=11.08 MB), p=11.08 MB, 1-set=22.15 MB, 8-set=177.21 MB
+SMEM: stock_tc8=231552 B, ctr8pp_3wg=167088 B (B_ALL=46592 B), ctr8pp_2wg=158856 B (B_ALL=46592 B)
+
+Computing exact CPU FP32 reference (5120000 live outputs)...
+
+--- Verification (all 128 x 200 x 200 = 5,120,000 live BF16 outputs + sentinel OOB check) ---
+  stock_tc8 (C276 verbatim)  | vs_cpu rel_rms=1.682954e-03 max_abs=6.860018e-03 | padColNZ=0 oobRowClob=0 | bit_diffs_vs_stock=0
+  diag_tc8_fenced (no C7520) | vs_cpu rel_rms=1.682954e-03 max_abs=6.860018e-03 | padColNZ=0 oobRowClob=0 | bit_diffs_vs_stock=0
+  ctr8pp_3wg_o1_l2none       | vs_cpu rel_rms=1.682954e-03 max_abs=6.860018e-03 | padColNZ=0 oobRowClob=0 | bit_diffs_vs_stock=0
+  ctr8pp_3wg_o1_l2128        | vs_cpu rel_rms=1.682954e-03 max_abs=6.860018e-03 | padColNZ=0 oobRowClob=0 | bit_diffs_vs_stock=0
+  ctr8pp_3wg_o0_l2none       | vs_cpu rel_rms=1.682954e-03 max_abs=6.860018e-03 | padColNZ=0 oobRowClob=0 | bit_diffs_vs_stock=0
+  ctr8pp_3wg_o0_l2128        | vs_cpu rel_rms=1.682954e-03 max_abs=6.860018e-03 | padColNZ=0 oobRowClob=0 | bit_diffs_vs_stock=0
+  ctr8pp_2wg_o1_l2none       | vs_cpu rel_rms=1.682954e-03 max_abs=6.860018e-03 | padColNZ=0 oobRowClob=0 | bit_diffs_vs_stock=0
+  ctr8pp_2wg_o1_l2128        | vs_cpu rel_rms=1.682954e-03 max_abs=6.860018e-03 | padColNZ=0 oobRowClob=0 | bit_diffs_vs_stock=0
+  ctr8pp_2wg_o0_l2none       | vs_cpu rel_rms=1.682954e-03 max_abs=6.860018e-03 | padColNZ=0 oobRowClob=0 | bit_diffs_vs_stock=0
+  ctr8pp_2wg_o0_l2128        | vs_cpu rel_rms=1.682954e-03 max_abs=6.860018e-03 | padColNZ=0 oobRowClob=0 | bit_diffs_vs_stock=0
+ALL VARIANTS VERIFIED: 0 bit diffs vs stock_tc8 across all 5,120,000 live BF16 outputs!
+
+--- Benchmark (1184 calls via CUDA Graph, median of 5 replays) ---
+
+[Regime A1: L2-Warm 1-set (22.15 MB, post-tin90 ceiling, 1184 calls)]
+  Variant                    | ms(1184) |  us/call |  delta ms |  gain % | verdict
+  stock_tc8 (C276 verbatim)  |    9.664 |    8.162 |    -0.000 |  +0.00% | BASELINE
+  diag_tc8_fenced (no C7520) |    9.330 |    7.880 |    -0.333 |  +3.45% | DIAG
+  ctr8pp_3wg_o1_l2none       |    8.805 |    7.437 |    -0.859 |  +8.89% | KILL
+  ctr8pp_3wg_o1_l2128        |    8.803 |    7.435 |    -0.861 |  +8.91% | KILL
+  ctr8pp_3wg_o0_l2none       |    8.406 |    7.100 |    -1.258 | +13.02% | KILL
+  ctr8pp_3wg_o0_l2128        |    8.405 |    7.099 |    -1.259 | +13.03% | KILL
+  ctr8pp_2wg_o1_l2none       |    8.054 |    6.802 |    -1.610 | +16.66% | KILL
+  ctr8pp_2wg_o1_l2128        |    8.052 |    6.800 |    -1.612 | +16.68% | KILL
+  ctr8pp_2wg_o0_l2none       |    8.035 |    6.786 |    -1.629 | +16.86% | KILL
+  ctr8pp_2wg_o0_l2128        |    8.035 |    6.786 |    -1.629 | +16.86% | KILL
+
+[Regime A2: L2-Warm 2-set (44.30 MB < 50 MB L2, 1184 calls)]
+  Variant                    | ms(1184) |  us/call |  delta ms |  gain % | verdict
+  stock_tc8 (C276 verbatim)  |   12.691 |   10.719 |    -0.000 |  +0.00% | BASELINE
+  diag_tc8_fenced (no C7520) |   12.319 |   10.404 |    -0.372 |  +2.93% | DIAG
+  ctr8pp_3wg_o1_l2none       |   11.668 |    9.855 |    -1.023 |  +8.06% | KILL
+  ctr8pp_3wg_o1_l2128        |   11.584 |    9.784 |    -1.108 |  +8.73% | KILL
+  ctr8pp_3wg_o0_l2none       |   11.160 |    9.426 |    -1.531 | +12.06% | KILL
+  ctr8pp_3wg_o0_l2128        |   10.925 |    9.227 |    -1.766 | +13.92% | KILL
+  ctr8pp_2wg_o1_l2none       |   10.778 |    9.103 |    -1.914 | +15.08% | KILL
+  ctr8pp_2wg_o1_l2128        |   10.539 |    8.901 |    -2.152 | +16.96% | KILL
+  ctr8pp_2wg_o0_l2none       |   10.971 |    9.266 |    -1.720 | +13.55% | KILL
+  ctr8pp_2wg_o0_l2128        |   10.776 |    9.101 |    -1.915 | +15.09% | KILL
+
+[Regime B: HBM-Cold 8-set (177.2 MB >> 50 MB L2, 1184 calls)]
+  Variant                    | ms(1184) |  us/call |  delta ms |  gain % | verdict
+  stock_tc8 (C276 verbatim)  |   13.495 |   11.398 |    -0.000 |  +0.00% | BASELINE
+  diag_tc8_fenced (no C7520) |   13.177 |   11.129 |    -0.318 |  +2.36% | DIAG
+  ctr8pp_3wg_o1_l2none       |   13.099 |   11.064 |    -0.396 |  +2.93% | KILL
+  ctr8pp_3wg_o1_l2128        |   13.024 |   11.000 |    -0.472 |  +3.49% | KILL
+  ctr8pp_3wg_o0_l2none       |   12.402 |   10.475 |    -1.093 |  +8.10% | KILL
+  ctr8pp_3wg_o0_l2128        |   12.246 |   10.343 |    -1.249 |  +9.26% | KILL
+  ctr8pp_2wg_o1_l2none       |   11.860 |   10.017 |    -1.635 | +12.12% | KILL
+  ctr8pp_2wg_o1_l2128        |   11.646 |    9.836 |    -1.849 | +13.70% | KILL
+  ctr8pp_2wg_o0_l2none       |   11.970 |   10.109 |    -1.526 | +11.31% | KILL
+  ctr8pp_2wg_o0_l2128        |   11.865 |   10.021 |    -1.630 | +12.08% | KILL
+
+=== SUMMARY ===
+Best candidate (L2-warm 2-set): ctr8pp_2wg_o1_l2128
+  L2-warm 1-set: 8.052 ms vs 9.664 ms (delta -1.612 ms, +16.68%)
+  L2-warm 2-set: 10.539 ms vs 12.691 ms (delta -2.152 ms, +16.96%)
+  HBM-cold 8-set: 11.646 ms vs 13.495 ms (delta -1.849 ms, +13.70%)
+  Bit diffs vs stock_tc8: 0 (over 5,120,000 live BF16 outputs)
+OVERALL KILL-TEST VERDICT (bar: 0 bit diffs, 0 spills, >= 3.5 ms speedup): KILL

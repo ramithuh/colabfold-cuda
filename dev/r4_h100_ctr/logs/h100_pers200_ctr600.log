@@ -1,0 +1,129 @@
+=== PARALLEL CPU COMPILES [SMALL 8vCPU] (1 jobs, $0 GPU) ===
+
+==========
+== CUDA ==
+==========
+
+CUDA Version 13.0.3
+
+Container image Copyright (c) 2016-2023, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+This container image and its contents are governed by the NVIDIA Deep Learning Container License.
+By pulling and using the container, you accept the terms and conditions of this license:
+https://developer.nvidia.com/ngc/nvidia-deep-learning-container-license
+
+A copy of this license is made available in this container at /NGC-DL-CONTAINER-LICENSE for your convenience.
+
+WARNING: The NVIDIA Driver was not detected.  GPU functionality will not be available.
+   Use the NVIDIA Container Toolkit to start this container with GPU support; see
+   https://docs.nvidia.com/datacenter/cloud-native/ .
+
+ptxas info    : (C7519) warpgroup.arrive is injected in around line 23016 by compiler to allow use of registers in GMMA in function '_ZN11k_ctr4s_ref11contract4sKENS_6ParamsE'
+ptxas info    : (C7519) warpgroup.arrive is injected in around line 23077 by compiler to allow use of registers in GMMA in function '_ZN11k_ctr4s_ref11contract4sKENS_6ParamsE'
+ptxas info    : (C7519) warpgroup.arrive is injected in around line 23126 by compiler to allow use of registers in GMMA in function '_ZN11k_ctr4s_ref11contract4sKENS_6ParamsE'
+-rwxr-xr-x 1 root root 1.3M Dec 25 17:42 /vol/h100_kt/kt_r2_c5_ctr600/kt_r2_c5_ctr600
+[CPU kt_r2_c5_ctr600] rc=0 wall_s=11.57s
+=== PARALLEL MODAL H100 SXM RUNS (1 containers) ===
+
+==========
+== CUDA ==
+==========
+
+CUDA Version 13.0.3
+
+Container image Copyright (c) 2016-2023, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+This container image and its contents are governed by the NVIDIA Deep Learning Container License.
+By pulling and using the container, you accept the terms and conditions of this license:
+https://developer.nvidia.com/ngc/nvidia-deep-learning-container-license
+
+A copy of this license is made available in this container at /NGC-DL-CONTAINER-LICENSE for your convenience.
+
+NVIDIA H100 80GB HBM3, 620.70.10, 81559 MiB, 700.00 W, 345 MHz
+Cuda compilation tools, release 13.0, V13.0.88
+Build cuda_13.0.r13.0/compiler.36424714_0
+GPU: NVIDIA H100 80GB HBM3 (SM 9.0, 132 SMs, L2=50.0 MB)
+
+================ SUITE 1: 8a2 L=600 (m=608, ld=640, C=128, 2-slot cold) ================
+  [VERIFY OUT_E4M3 pers200_ord0] vs_CPU_e4m3_max=0.00781, vs_cuBLASLt_FA_max=0.00000 (diff=0/46080000)
+  [VERIFY OUT_E4M3 pers200_ord1] vs_CPU_e4m3_max=0.00781, vs_cuBLASLt_FA_max=0.00000 (diff=0/46080000)
+  [VERIFY OUT_E4M3 2ctaB_304] vs_CPU_e4m3_max=0.00781, vs_cuBLASLt_FA_max=0.00000 (diff=0/46080000)
+  --- OUT_E4M3 (cuBLASLt tile=30, R10 calls=1040, min bytes=138.2 MB) ---
+  [OUT_E4M3 cuBLASLt_ref  ]  56.87 us/call | R10(1040):  59.14 ms (delta  +0.00 ms, +0.00%) |  972.4 TF/s | 2.43 TB/s
+  [OUT_E4M3 pers208_ord0  ]  58.57 us/call | R10(1040):  60.91 ms (delta  +1.77 ms, -2.99%) |  944.1 TF/s | 2.36 TB/s
+  [OUT_E4M3 pers208_ord1  ]  59.09 us/call | R10(1040):  61.45 ms (delta  +2.31 ms, -3.91%) |  935.8 TF/s | 2.34 TB/s
+  [OUT_E4M3 2ctaB_160_144 ]  78.77 us/call | R10(1040):  81.92 ms (delta +22.78 ms, -38.52%) |  702.0 TF/s | 1.75 TB/s
+  [VERIFY OUT_BF16 pers200_ord0] vs_CPU_f32_max=0.00780, vs_cuBLASLt_FA_max=0.00000
+  [VERIFY OUT_BF16 pers200_ord1] vs_CPU_f32_max=0.00780, vs_cuBLASLt_FA_max=0.00000
+  [VERIFY OUT_BF16 2ctaB_304] vs_CPU_f32_max=0.00780, vs_cuBLASLt_FA_max=0.00000
+  --- OUT_BF16 (cuBLASLt tile=30, R10 calls=144, min bytes=184.3 MB) ---
+  [OUT_BF16 cuBLASLt_ref  ]  71.31 us/call | R10( 144):  10.27 ms (delta  +0.00 ms, +0.00%) |  775.4 TF/s | 2.58 TB/s
+  [OUT_BF16 pers208_ord0  ]  72.83 us/call | R10( 144):  10.49 ms (delta  +0.22 ms, -2.13%) |  759.2 TF/s | 2.53 TB/s
+  [OUT_BF16 pers208_ord1  ]  75.31 us/call | R10( 144):  10.84 ms (delta  +0.58 ms, -5.60%) |  734.3 TF/s | 2.45 TB/s
+  [OUT_BF16 2ctaB_160_144 ]  99.63 us/call | R10( 144):  14.35 ms (delta  +4.08 ms, -39.72%) |  555.0 TF/s | 1.85 TB/s
+
+================ 16a2 BF16 L=600 (m=608, ld=608, C=128, slots=2) ================
+  [VERIFY BF16 L=600 pers200_1p_o0   ] bit_diff=0 / 46080000, max_abs=0.000000
+  [VERIFY BF16 L=600 pers200_1p_o1   ] bit_diff=0 / 46080000, max_abs=0.000000
+  [VERIFY BF16 L=600 pers200_2p_o0   ] bit_diff=0 / 46080000, max_abs=0.000000
+  [VERIFY BF16 L=600 5ctaB_120       ] bit_diff=0 / 46080000, max_abs=0.000000
+  --- Ref=cuBLASLt (tile=30), min HBM=276.5 MB, compute=55.3 GFLOP ---
+  [L= 600 ld= 608 cuBLASLt_ref  ]  108.47 us/call | R10(1228):  133.20 ms (delta   +0.00 ms, +0.00%) |  509.8 TF/s | 2.55 TB/s
+  [L= 600 ld= 608 pers200_1p_o0 ]  116.71 us/call | R10(1228):  143.32 ms (delta  +10.12 ms, -7.60%) |  473.8 TF/s | 2.37 TB/s
+  [L= 600 ld= 608 pers200_1p_o1 ]  116.59 us/call | R10(1228):  143.17 ms (delta   +9.97 ms, -7.48%) |  474.3 TF/s | 2.37 TB/s
+  [L= 600 ld= 608 pers200_2p_o0 ]  122.09 us/call | R10(1228):  149.93 ms (delta  +16.73 ms, -12.56%) |  452.9 TF/s | 2.26 TB/s
+  [L= 600 ld= 608 5ctaB_120     ]  159.47 us/call | R10(1228):  195.83 ms (delta  +62.63 ms, -47.02%) |  346.7 TF/s | 1.73 TB/s
+
+================ 16a2 BF16 L=600 (m=608, ld=640, C=128, slots=2) ================
+  [VERIFY BF16 L=600 pers200_1p_o0   ] bit_diff=0 / 46080000, max_abs=0.000000
+  [VERIFY BF16 L=600 pers200_1p_o1   ] bit_diff=0 / 46080000, max_abs=0.000000
+  [VERIFY BF16 L=600 pers200_2p_o0   ] bit_diff=0 / 46080000, max_abs=0.000000
+  --- Ref=cuBLASLt (tile=30), min HBM=276.5 MB, compute=55.3 GFLOP ---
+  [L= 600 ld= 640 cuBLASLt_ref  ]  109.54 us/call | R10(1228):  134.51 ms (delta   +0.00 ms, +0.00%) |  504.8 TF/s | 2.52 TB/s
+  [L= 600 ld= 640 pers200_1p_o0 ]  119.25 us/call | R10(1228):  146.44 ms (delta  +11.93 ms, -8.87%) |  463.7 TF/s | 2.32 TB/s
+  [L= 600 ld= 640 pers200_1p_o1 ]  122.42 us/call | R10(1228):  150.33 ms (delta  +15.82 ms, -11.76%) |  451.7 TF/s | 2.26 TB/s
+  [L= 600 ld= 640 pers200_2p_o0 ]  128.12 us/call | R10(1228):  157.33 ms (delta  +22.82 ms, -16.96%) |  431.6 TF/s | 2.16 TB/s
+
+================ 16a2 BF16 L=400 (m=400, ld=400, C=128, slots=2) ================
+  [VERIFY BF16 L=400 pers200_1p_o0   ] bit_diff=0 / 20480000, max_abs=0.000000
+  [VERIFY BF16 L=400 pers200_1p_o1   ] bit_diff=0 / 20480000, max_abs=0.000000
+  [VERIFY BF16 L=400 pers200_2p_o0   ] bit_diff=0 / 20480000, max_abs=0.000000
+  --- Ref=ctr4s_ref (tile=0), min HBM=122.9 MB, compute=16.4 GFLOP ---
+  [L= 400 ld= 400 ctr4s_ref     ]   51.85 us/call | R10(1228):   63.68 ms (delta   +0.00 ms, +0.00%) |  316.0 TF/s | 2.37 TB/s
+  [L= 400 ld= 400 pers200_1p_o0 ]   49.35 us/call | R10(1228):   60.60 ms (delta   -3.08 ms, +4.84%) |  332.0 TF/s | 2.49 TB/s
+  [L= 400 ld= 400 pers200_1p_o1 ]   48.97 us/call | R10(1228):   60.13 ms (delta   -3.55 ms, +5.57%) |  334.6 TF/s | 2.51 TB/s
+  [L= 400 ld= 400 pers200_2p_o0 ]   49.74 us/call | R10(1228):   61.08 ms (delta   -2.60 ms, +4.08%) |  329.4 TF/s | 2.47 TB/s
+
+================ 16a2 BF16 L=800 (m=800, ld=832, C=128, slots=2) ================
+  [VERIFY BF16 L=800 pers200_1p_o0   ] bit_diff=0 / 81920000, max_abs=0.000000
+  [VERIFY BF16 L=800 pers200_1p_o1   ] bit_diff=0 / 81920000, max_abs=0.000000
+  [VERIFY BF16 L=800 pers200_2p_o0   ] bit_diff=0 / 81920000, max_abs=0.000000
+  --- Ref=cuBLASLt (tile=29), min HBM=491.5 MB, compute=131.1 GFLOP ---
+  [L= 800 ld= 832 cuBLASLt_ref  ]  215.91 us/call | R10(1228):  265.14 ms (delta   +0.00 ms, +0.00%) |  607.1 TF/s | 2.28 TB/s
+  [L= 800 ld= 832 pers200_1p_o0 ]  228.30 us/call | R10(1228):  280.35 ms (delta  +15.21 ms, -5.74%) |  574.1 TF/s | 2.15 TB/s
+  [L= 800 ld= 832 pers200_1p_o1 ]  233.23 us/call | R10(1228):  286.40 ms (delta  +21.26 ms, -8.02%) |  562.0 TF/s | 2.11 TB/s
+  [L= 800 ld= 832 pers200_2p_o0 ]  253.10 us/call | R10(1228):  310.81 ms (delta  +45.66 ms, -17.22%) |  517.9 TF/s | 1.94 TB/s
+
+================ 16a2 BF16 L=1000 (m=1008, ld=1024, C=128, slots=2) ================
+  [VERIFY BF16 L=1000 pers200_1p_o0   ] bit_diff=0 / 128000000, max_abs=0.000000
+[H100 DONE kt_r2_c5_ctr600] rc=0 gpu_s=26.5s est_cost=$0.0291
+  [VERIFY BF16 L=1000 pers200_1p_o1   ] bit_diff=0 / 128000000, max_abs=0.000000
+  [VERIFY BF16 L=1000 pers200_2p_o0   ] bit_diff=0 / 128000000, max_abs=0.000000
+  --- Ref=cuBLASLt (tile=184), min HBM=768.0 MB, compute=256.0 GFLOP ---
+  [L=1000 ld=1024 cuBLASLt_ref  ]  360.04 us/call | R10(1228):  442.13 ms (delta   +0.00 ms, +0.00%) |  711.0 TF/s | 2.13 TB/s
+  [L=1000 ld=1024 pers200_1p_o0 ]  445.89 us/call | R10(1228):  547.56 ms (delta +105.42 ms, -23.84%) |  574.1 TF/s | 1.72 TB/s
+  [L=1000 ld=1024 pers200_1p_o1 ]  446.93 us/call | R10(1228):  548.83 ms (delta +106.70 ms, -24.13%) |  572.8 TF/s | 1.72 TB/s
+  [L=1000 ld=1024 pers200_2p_o0 ]  429.68 us/call | R10(1228):  527.65 ms (delta  +85.51 ms, -19.34%) |  595.8 TF/s | 1.79 TB/s
+
+================ 16a2 BF16 L=1200 (m=1200, ld=1216, C=128, slots=2) ================
+  [VERIFY BF16 L=1200 pers200_1p_o0   ] bit_diff=0 / 184320000, max_abs=0.000000
+  [VERIFY BF16 L=1200 pers200_1p_o1   ] bit_diff=0 / 184320000, max_abs=0.000000
+  [VERIFY BF16 L=1200 pers200_2p_o0   ] bit_diff=0 / 184320000, max_abs=0.000000
+  --- Ref=cuBLASLt (tile=201), min HBM=1105.9 MB, compute=442.4 GFLOP ---
+  [L=1200 ld=1216 cuBLASLt_ref  ]  649.19 us/call | R10(1228):  797.20 ms (delta   +0.00 ms, +0.00%) |  681.4 TF/s | 1.70 TB/s
+  [L=1200 ld=1216 pers200_1p_o0 ]  774.69 us/call | R10(1228):  951.32 ms (delta +154.12 ms, -19.33%) |  571.0 TF/s | 1.43 TB/s
+  [L=1200 ld=1216 pers200_1p_o1 ]  825.51 us/call | R10(1228): 1013.73 ms (delta +216.52 ms, -27.16%) |  535.9 TF/s | 1.34 TB/s
+  [L=1200 ld=1216 pers200_2p_o0 ]  847.53 us/call | R10(1228): 1040.77 ms (delta +243.57 ms, -30.55%) |  521.9 TF/s | 1.30 TB/s
+
+ALL VERIFICATIONS PASSED!
+[H100 kt_r2_c5_ctr600] rc=0 gpu_s=26.50s est_cost=$0.0291
