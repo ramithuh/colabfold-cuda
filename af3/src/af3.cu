@@ -379,6 +379,13 @@ static int foldMain(int argc, char** argv) {
     if (modelDefaults) { if (!applyRunDefaults(family, setR, setS, setSteps, recycles, samples, steps)) return 1; }
     else { if (!setR) recycles = 10; if (!setS) samples = 5; }
   }
+#if LF_DIFF_SE3_CACHE
+  if (se3cache::mode() == se3cache::Mode::Dec100) {
+    bool setSteps = false;
+    for (int i = 2; i < argc; ++i) setSteps |= !strncmp(argv[i], "--steps=", 8);
+    if (!setSteps) steps = std::min(steps, 100);
+  }
+#endif
   if (nativeSampler) {
     bool setUpdate = false, setSchedule = false, setMsaDraw = false;
     for (int i = 2; i < argc; ++i) {
@@ -555,7 +562,12 @@ static int foldMain(int argc, char** argv) {
   setAdaMode(M.flag("trunk.dialect.chaiAtomStack"));     // (chai-1's adaptive LayerNorm form, for every atom and token stack)
   // (the arithmetic it runs in and the --approx level: a kept log says which mode it timed, MAIZE)
   const bool eight = fp8Tensor() || fp8Asked90() || int8Asked();
+#if LF_DIFF_SE3_CACHE
+  const std::string level = (lfmath::allowApprox() ? " --approx=" + std::to_string(processSettingsHeld().approx) : std::string()) +
+                            (se3cache::configured() ? std::string(" --frame-cache=") + se3cache::modeName() : std::string());
+#else
   const std::string level = lfmath::allowApprox() ? " --approx=" + std::to_string(processSettingsHeld().approx) : "";
+#endif
   printf("loaded %zu entries in %.1f s; %d tokens (%s%s)\n", M.index.size(),
          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
          (int)M.meta("batch.tokens"), proc().f32 ? "32-bit" : eight ? "8-bit kernels" : "16-bit", level.c_str());
@@ -1273,6 +1285,10 @@ static int foldMain(int argc, char** argv) {
       LEVER_FLOOR = 0;
       if (keptLo >= 0) { fprintf(stderr, "several GPUs: ten seed x sample runs at most yet\n"); return 1; }
       if (df.graph) CK(cudaGraphExecDestroy(df.graph));
+#if LF_DIFF_SE3_CACHE
+      for (int fk = 0; fk < 4; ++fk) { if (df.fastGraphs[fk]) { CK(cudaGraphExecDestroy(df.fastGraphs[fk])); df.fastGraphs[fk] = nullptr; } df.fastWarm[fk] = false; }
+      df.fastTokSized = false;
+#endif
       if (!structural) {             // (the trunk's pair as the first batch's preparation read it: parked again where it was)
         if (pairParked && t.pair) parkToHost(t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4));
         dP = t.pair;
@@ -1873,6 +1889,10 @@ static int foldMain(int argc, char** argv) {
     if (profiling) trace.stop(40);
     }
     if (df.graph) CK(cudaGraphExecDestroy(df.graph));
+#if LF_DIFF_SE3_CACHE
+    for (int fk = 0; fk < 4; ++fk) { if (df.fastGraphs[fk]) { CK(cudaGraphExecDestroy(df.fastGraphs[fk])); df.fastGraphs[fk] = nullptr; } df.fastWarm[fk] = false; }
+    df.fastTokSized = false;
+#endif
     df.preSingle = df.preSnProj = nullptr;
     DIFF_BIAS_E8_ROWS5 = false;
     pvRedo = pvOverflow;
@@ -2020,6 +2040,9 @@ static int foldMain(int argc, char** argv) {
         else if (!f.compare(0, 11, "--affinity=")) affinityChain = f.substr(11);
         else if (f == "--fold") {}
         else if (int p = jobPrecisionFlag(f, !fast)) { if (p < 0) return 1; }   // (--f32 as the server's; common.cuh)
+#if LF_DIFF_SE3_CACHE
+        else if (int p = se3cache::jobFlag(f)) { if (p < 0) return 1; }
+#endif
         else {
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --samples, --steps, "
                           "--recycles, --seed(s), the sampler's, --frames, --defaults, --af3-defaults, --native-sampler, --msa-draw, --recycle-tolerance, --save-*, "
@@ -2031,6 +2054,9 @@ static int foldMain(int argc, char** argv) {
       if (jobDefaults && jobModelDefaults) { fprintf(stderr, "--af3-defaults and --defaults are two settings: give one\n"); return 1; }
       if (jobDefaults) { if (!setR) recycles = 10; if (!setS) samples = 5; }     // (as --af3-defaults does a cold fold)
       if (jobModelDefaults && !applyRunDefaults(family, setR, setS, setSteps, recycles, samples, steps)) return 1;
+#if LF_DIFF_SE3_CACHE
+      if (jobModelDefaults && se3cache::mode() == se3cache::Mode::Dec100 && !setSteps) steps = std::min(steps, 100);
+#endif
       if (jobNativeSampler) applyNativeSampler(family, setUpdate, setSchedule, setMsaDraw, diffusion);
       if (!framesDir.empty() && !framesDirReady(framesDir)) return 1;
       if (lf::unscored(confidenceMode) && !affinityChain.empty()) { fprintf(stderr, "--affinity requires confidence ranking\n"); return 1; }
@@ -2091,11 +2117,17 @@ static int foldMain(int argc, char** argv) {
 int main(int argc, char** argv) {
   lfmath::MANAGED = true;
   processSettings(argc, argv);      // (the process's own flags, out of argv - before the ranks fork: common.cuh)
+#if LF_DIFF_SE3_CACHE
+  se3cache::parseArgs(argc, argv, proc().f32);
+#endif
   haccFlag() = lfmath::allowApprox();
   // --score-pdb=FILE scores a structure and folds nothing: straight to it, past the job front end (which would ask for a job)
   for (int i = 1; i < argc; ++i) if (!strncmp(argv[i], "--score-pdb=", 12)) return scorePdbMain(argv[i] + 12);
   {
     const int world = mg::gpusArg(argc, argv);   // --gpus=N|all: one fold across several GPUs (before any CUDA call: multigpu.cuh)
+#if LF_DIFF_SE3_CACHE
+    if (world > 1 && se3cache::configured()) { fprintf(stderr, "several GPUs fold one job at a time: no --frame-cache\n"); return 1; }
+#endif
     if (world > 1)
       for (int i = 1; i < argc; ++i)
         if (!strcmp(argv[i], "--embeddings-only") || !strncmp(argv[i], "--serve", 7) ||

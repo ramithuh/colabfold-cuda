@@ -1022,6 +1022,12 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     if ((double)real > M.meta("trunk.dialect.samplerGammaTokenCutoff")) gamma0 = 0;
   }
   std::vector<float> rot((size_t)steps * ns * 12), tHats(steps);
+#if LF_DIFF_SE3_CACHE
+  const bool useFrameCache = se3cache::configured() && DIFF_HALF && !CHAI_SECOND_ORDER &&
+                             !opt.multistep && opt.motifSlots.empty() && steps >= 2;
+  se3cache::FoldGuard frameCacheGuard(useFrameCache, steps);
+  const std::vector<uint8_t> frameLock = se3cache::active() ? se3cache::buildFrameLock(steps) : std::vector<uint8_t>();
+#endif
   for (int k = 0; k < ns; ++k) {
     Normal normal(seeds[k]);
     for (int s = 0; s < steps; ++s) {
@@ -1035,8 +1041,19 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       for (int d = 0; d < 3; ++d) e1[d] = w[d] * s1;
       e2[0] = e0[1] * e1[2] - e0[2] * e1[1]; e2[1] = e0[2] * e1[0] - e0[0] * e1[2]; e2[2] = e0[0] * e1[1] - e0[1] * e1[0];
       float* r = &rot[((size_t)s * ns + k) * 12];
+#if LF_DIFF_SE3_CACHE
+      const double t0 = normal(), t1 = normal(), t2 = normal();
+      if (!frameLock.empty() && frameLock[(size_t)s]) {
+        r[0] = 1.f; r[1] = 0.f; r[2] = 0.f; r[3] = 0.f; r[4] = 1.f; r[5] = 0.f;
+        r[6] = 0.f; r[7] = 0.f; r[8] = 1.f; r[9] = 0.f; r[10] = 0.f; r[11] = 0.f;
+      } else {
+        for (int d = 0; d < 3; ++d) { r[d] = (float)e0[d]; r[3 + d] = (float)e1[d]; r[6 + d] = (float)e2[d]; }
+        r[9] = (float)t0; r[10] = (float)t1; r[11] = (float)t2;
+      }
+#else
       for (int d = 0; d < 3; ++d) { r[d] = (float)e0[d]; r[3 + d] = (float)e1[d]; r[6 + d] = (float)e2[d]; }
       for (int d = 0; d < 3; ++d) r[9 + d] = (float)normal();
+#endif
     }
   }
   float* dX = scratch<float>("sample.x", all3);
@@ -1059,8 +1076,13 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   // CUDA 12.4+ conditional graph while-loops are supported on sm_80+ (Ampere and newer).
   // (a Hopper card alone: on a B200, RTX PRO 6000, L40S and A100 the loop's steps take 0-2% longer than the graphs launched one
   //  by one, and its centroid, summed 128 atoms at a time, moves the last digits - 100 cases, eight models, 200-1,000 tokens)
+#if LF_DIFF_SE3_CACHE
+  const bool loopPath = !se3cache::active() && hopperKernels() && dfOpt && GRAPHS && !STAGES && !FRAME_HOOK && opt.motifSlots.empty() &&
+                        !realign && !opt.multistep && steps >= 2;
+#else
   const bool loopPath = hopperKernels() && dfOpt && GRAPHS && !STAGES && !FRAME_HOOK && opt.motifSlots.empty() &&
                         !realign && !opt.multistep && steps >= 2;
+#endif
   // (a body of the loop takes `unroll` steps; the conditioning products are made a body's levels at a time - preGFill -
   // so the precompute, which onLevels can start, is told before it)
   static const int unrollAsked = 4;
@@ -1238,13 +1260,25 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     centroidAugmentNoiseK<<<ns, 1024, 0, STREAM>>>(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12,
                                                    dSeeds, (uint32_t)step, (float)injected, atoms, nullptr, pendingD, pendingCoef);
     pendingD = nullptr;
+#if LF_DIFF_SE3_CACHE
+    if (se3cache::active()) se3cache::CUR_STEP = step - 1;
+#endif
     const float* d = denoiseFn(dNoisy, (float)tHat, dLevels + step - 1);
     if (step == 1 && STAGES) { CK(cudaStreamSynchronize(STREAM)); STAGE_MS.clear(); }
     if (!opt.motifSlots.empty() && tHat > opt.motifUntil) d = inpaintMotif(d, opt, atoms);
     if (FRAME_HOOK) FRAME_HOOK(d, step, steps);
     // (boltz2: the noisy copy rigid-aligned onto the answer, each sample, before the step - rigid.cuh)
+#if LF_DIFF_SE3_CACHE
+    // Under SE(3) frame caching, align the denoised answer onto dNoisy's locked frame instead of rotating dNoisy.
+    if (realign && se3cache::active()) {
+      if (hopperKernels()) rigidAlignPolarK<<<ns, 256, 0, STREAM>>>(const_cast<float*>(d), dNoisy, dMask, (int)atoms);
+      else                 rigidAlignK<<<ns, 256, 0, STREAM>>>(const_cast<float*>(d), dNoisy, dMask, (int)atoms);
+    } else if (realign && hopperKernels()) rigidAlignPolarK<<<ns, 256, 0, STREAM>>>(dNoisy, d, dMask, (int)atoms);
+    else if (realign) rigidAlignK<<<ns, 256, 0, STREAM>>>(dNoisy, d, dMask, (int)atoms);
+#else
     if (realign && hopperKernels()) rigidAlignPolarK<<<ns, 256, 0, STREAM>>>(dNoisy, d, dMask, (int)atoms);
     else if (realign) rigidAlignK<<<ns, 256, 0, STREAM>>>(dNoisy, d, dMask, (int)atoms);
+#endif
     const double coef = opt.exponential ? std::pow(level / tHat, stepScale) - 1 : stepScale * (level - tHat) / tHat;
     // the multistep weight w = 1 / (2 rho), rho the previous gap between evaluated levels over this step's, both in
     // log sigma; the first step, and any whose levels do not fall, is the plain exponential step (w 0)
