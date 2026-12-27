@@ -5,6 +5,12 @@
 #include "pairtrack.cuh"
 #include "atomffn90ln.cuh"   // (Hopper: the atom blocks' transition in one kernel)
 #include "atomatt90.cuh"     // (Hopper: two-head RS-mode WGMMA + structural-sparse PV atom attention)
+#ifndef LF_ATOM_ZQK90
+#define LF_ATOM_ZQK90 1
+#endif
+#if defined(LF_AF3_MAIN_TU) && LF_ATOM_ZQK90
+#include "atomatt90_zqk.cuh"
+#endif
 #include "atom80.cuh"        // (sm_80+: fused cross-arch atom QKV + FFN kernels on mma.sync)
 #include "../../plm/esm2.cuh"
 #include "../../plm/export.cuh"
@@ -224,6 +230,10 @@ struct AtomBlockCache {
   __nv_bfloat16 *qShift16 = nullptr, *kShift16 = nullptr, *ffwShift16 = nullptr;
   bool chained = false;     // the keys' adaptive LN reads the normalised queries (OpenDDE, protenix2)
   uint4 *qSS = nullptr, *kSS = nullptr, *fSS = nullptr;   // [q1][32] f16x4 scale, bf16x4 shift (atomfq90.cuh; with zg16 and tg16)
+#if LF_ATOM_ZQK90
+  const half* pAtomStatic = nullptr;                      // [subsets, 4, 32, 128] MMA-packed static softmax(B_atom)
+  const uint8_t* atomQMask = nullptr;                     // [subsets * 2] 4-bit active 32-key quarter bitmask
+#endif
 };
 #if defined(LF_AF3_MAIN_TU)
 __global__ void packAtomCondFqK(const float* __restrict__ qs, const float* __restrict__ qh, const float* __restrict__ ks,
@@ -302,7 +312,12 @@ inline void adaCond(const float* cond, size_t rows, int C, int condC, const std:
 // The key side's scale and shift are per ATOM (a key row is a gathered query row), so they are
 // computed over the query rows and the block gathers the projected keys and values instead.
 inline AtomBlockCache prepareAtomBlock(const std::string& B, const float* qCond, size_t qRows, int C,
+#if LF_ATOM_ZQK90
+                                       float* pairLogits, const half* pAtomStatic = nullptr,
+                                       const uint8_t* atomQMask = nullptr) {
+#else
                                        float* pairLogits) {
+#endif
   AtomBlockCache c{};
   auto a = [&](const std::string& tag, size_t n) { return scratch<float>(B + tag, n); };
   c.qScale = a(".qs", qRows * C); c.qShift = a(".qh", qRows * C);
@@ -317,6 +332,10 @@ inline AtomBlockCache prepareAtomBlock(const std::string& B, const float* qCond,
   linear<float, float>(qCond, c.tg, qRows, C, C, B + ".ffwAdaptiveZeroCondWeights");
   addBiasRowsK<true><<<blocks((C & 3) == 0 ? (qRows * (C >> 2)) : (qRows * C)), 256, 0, STREAM>>>(c.tg, W(B + ".ffwAdaptiveZeroCondBias"), qRows, C);
   c.pairLogits = pairLogits;
+#if LF_ATOM_ZQK90
+  c.pAtomStatic = pAtomStatic;
+  c.atomQMask = atomQMask;
+#endif
   c.chained = M.flag(B + ".chainedAtomLayerNorm");
 #if defined(LF_AF3_MAIN_TU)
   if (lfmath::allowApprox() && !ADA_RAW && C == 128 && !c.chained && affn90::fq::takes(5 * qRows, qRows)) {
@@ -1716,6 +1735,17 @@ inline bool atomFqOn(const std::string& E, const std::vector<AtomBlockCache>& bl
   return false;
 #endif
 }
+#if LF_ATOM_ZQK90
+inline bool atomWin6ZqkEligible(const std::string& B, const AtomBlockCache& bc, int subsets) {
+  return LF_ATOM_WIN6 && lfmath::allowApprox() && hopperKernels() &&
+         atomAttH2On() && atomU4On() && (subsets <= 1024) && (subsets * 32 >= 128) &&
+         (ATOM_S0 == 0 && ATOM_S1 == 0) && ATOM_WINDOWS.ok && (NS == 5) &&
+         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+         (bc.atomQMask != nullptr) && (bc.pAtomStatic != nullptr) &&
+         (B.compare(0, 11, "targetFeat.") != 0) && !hasW(B + ".queryLayerNormScale") &&
+         ((long)NS * subsets * 2 > 4L * tri90::smCount());
+}
+#endif
 inline void atomFqStart(int src, const std::string& B0, const AtomBlockCache& bc, size_t q1, const float* q, const float* x, const int* idx,
                         const float* gmask, const float* qMask, const float* Wp, size_t n, int dense, __nv_bfloat16* act16) {
   const size_t A = (size_t)NS * q1;
@@ -1736,7 +1766,12 @@ inline void atomFqStart(int src, const std::string& B0, const AtomBlockCache& bc
   p.qScSh16 = bc.qSS; p.kScSh16 = bc.kSS; p.qg = qg; p.kv = qg + A * 2 * 128;
   p.A = (int)A; p.q1 = (int)q1; p.invQ = 0xffffffffu / (unsigned)q1; p.eps = 1e-5f;
   p.stQ = q; p.stActOut16 = act16; p.stX = x; p.stIdx = idx; p.stGmask = gmask; p.stQMask = qMask; p.stWp = Wp; p.stN = n; p.stDense = dense;
+#if LF_ATOM_ZQK90
+  const bool useZqk = atomatt90::zqk::ACTIVE && atomWin6ZqkEligible(B0, bc, (int)(q1 / 32));
+  affn90::fq::tu_launchStart(p, src, fresh, STREAM, pdlOn(), useZqk);
+#else
   affn90::fq::tu_launchStart(p, src, fresh, STREAM, pdlOn());
+#endif
 }
 inline void atomFqFfn(const AtomFq& fq, const std::string& B, const AtomBlockCache& bc, size_t q1, const half* gathered, const float* mask,
                       float* act, half* act16Out, bool deferAdd = true) {
@@ -1784,7 +1819,12 @@ inline void atomFqFfn(const AtomFq& fq, const std::string& B, const AtomBlockCac
     p.actOut16 = fq.act16;
     p.tm_w = atomFqQkvMap(atomFqQkvW(fq.nextB, fresh));
     p.qScSh16 = fq.next->qSS; p.kScSh16 = fq.next->kSS; p.qg = qg; p.kv = qg + A * 2 * 128; p.qEps = 1e-5f;
+#if LF_ATOM_ZQK90
+    const bool useZqk = atomatt90::zqk::ACTIVE && atomWin6ZqkEligible(fq.nextB, *fq.next, (int)(q1 / 32));
+    affn90::fq::tu_launchFfnQkv(p, fresh, STREAM, pdlOn(), useZqk);
+#else
     affn90::fq::tu_launchFfnQkv(p, fresh, STREAM, pdlOn());
+#endif
   } else {
     p.act = act; p.act16Out = act16Out;
     affn90::fq::tu_launchFfnLast(p, fresh, STREAM, pdlOn());
@@ -1955,6 +1995,17 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
           // raises the overflow flag and the fold's retry does not run it again - pLDDT 93 -> 28 with a ligand 032)
           const bool atomAttHacc = lfmath::allowApprox() && B.compare(0, 11, "targetFeat.") != 0;
           // (several samples, more than one wave of blocks; with f32 sums asked for, or no flag to raise, the kernel below)
+#if LF_ATOM_ZQK90
+          if (atomWin6ZqkEligible(B, bc, subs)) {
+            fl90::PV_HACC_USED = true;
+            const bool useZqk = atomatt90::zqk::ACTIVE;
+            atomatt90::zqk::tu_launchAtomWin6Zqk(
+                (const half*)qg, qBias, (const half*)kvAtomAll, q1,
+                useZqk ? bc.pAtomStatic : plH, bc.atomQMask, gathered, subs, NS,
+                1.f / sqrtf((float)D), outScale, ATOM_WINDOWS.kBase, ATOM_WINDOWS.kLo, ATOM_WINDOWS.kHi,
+                ATOM_WINDOWS.rows, fl90::pvOvfDev(), STREAM, pdl && fusedQkv && qBias != nullptr && pdlOn(), useZqk);
+          } else
+#endif
           if (LF_ATOM_WIN6 && atomAttHacc && ATOM_WINDOWS.ok && NS > 1 && sh.keys == 128 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
               (long)NS * subs * 2 > 4L * tri90::smCount()) {
             fl90::PV_HACC_USED = true;
@@ -2767,7 +2818,13 @@ __global__ void computeAtomConsecK(const int* __restrict__ q2kIdx, const float* 
   if (lane == 0) consecOut[ss] = allOk ? base : -1;
 }
 inline void packAtomPairLogitsMMA(const std::vector<float*>& logits, const float* qMask, const float* kMask,
+#if LF_ATOM_ZQK90
+                                  int subsets, int heads, int D, int queries, int keys, bool keyMasked,
+                                  const std::string& scope = "", std::vector<const half*>* pStaticOut = nullptr,
+                                  std::vector<const uint8_t*>* qMaskOut = nullptr) {
+#else
                                   int subsets, int heads, int D, int queries, int keys, bool keyMasked) {
+#endif
   if (!ATOM_HALF || D != 32 || queries != 32 || keys != 128 || logits.empty()) return;
   size_t per = (size_t)subsets * heads * 32 * 128;
   float* tmp = scratch<float>("apl.flat", per);
@@ -2778,9 +2835,40 @@ inline void packAtomPairLogitsMMA(const std::vector<float*>& logits, const float
       ATOM_WINDOWS = atomKeyWindows(subsets, keys, queries);
       if (!capturingNow()) (void)fl90::pvOvfDev();      // (its first call allocates: not inside a graph's capture)
     }
+#if LF_ATOM_ZQK90
+    const int nTokZqk = M.has("batch.features.tokenIndex") ? (int)M.len("batch.features.tokenIndex") : (subsets * 4);
+    const bool buildZqk = LF_ATOM_WIN6 && (nTokZqk >= atomatt90::zqk::MIN_TOKENS) && (heads == 4) &&
+                          packIds && (subsets * queries >= 128) && ((long)5 * subsets * 2 > 4L * tri90::smCount()) &&
+                          !scope.empty() && (scope.compare(0, 11, "targetFeat.") != 0) &&
+                          hopperKernels() && lfmath::allowApprox() && ATOM_WINDOWS.ok;
+    if (pStaticOut) pStaticOut->assign(logits.size(), nullptr);
+    if (qMaskOut)   qMaskOut->assign(logits.size(), nullptr);
+#endif
 #endif
     Gather q2k = packIds ? gatherOf("batch.queriesToKeys") : Gather{};
     const size_t copyBytes = per * sizeof(half) + (packIds ? ((size_t)subsets * 128 * sizeof(uint16_t) + (size_t)subsets * sizeof(int)) : 0);
+#if defined(LF_AF3_MAIN_TU) && LF_ATOM_ZQK90
+    for (size_t bi = 0; bi < logits.size(); ++bi) {
+      float* pl = logits[bi];
+      if (buildZqk) {
+        const std::string btag = scope + ".b" + std::to_string(bi);
+        uint8_t* qmBuf = scratch<uint8_t>(btag + ".qm", (size_t)subsets * 2);
+        half* psBuf = scratch<half>(btag + ".pstatic", per);
+        atomatt90::zqk::tu_launchAtomBuildMeta(pl, qMask, kMask, qmBuf, psBuf, subsets, keyMasked,
+                                               atomatt90::zqk::DELTA_B, STREAM);
+        if (qMaskOut) (*qMaskOut)[bi] = qmBuf;
+        if (pStaticOut) (*pStaticOut)[bi] = psBuf;
+      }
+      packAtomPairLogitsMMAK_H2<<<blocks(per / 4), 256, 0, STREAM>>>(
+        pl, qMask, kMask, reinterpret_cast<uint2*>(tmp), subsets, heads, keyMasked, q2k.idx, q2k.mask);
+      if (packIds) {
+        int* consecOut = reinterpret_cast<int*>(
+            reinterpret_cast<uint8_t*>(tmp) + per * sizeof(half) + (size_t)subsets * 128 * sizeof(uint16_t));
+        computeAtomConsecK<<<(unsigned)((subsets + 3) / 4), 128, 0, STREAM>>>(q2k.idx, q2k.mask, consecOut, subsets);
+      }
+      CK(cudaMemcpyAsync(pl, tmp, copyBytes, cudaMemcpyDeviceToDevice, STREAM));
+    }
+#else
     for (float* pl : logits) {
       packAtomPairLogitsMMAK_H2<<<blocks(per / 4), 256, 0, STREAM>>>(
         pl, qMask, kMask, reinterpret_cast<uint2*>(tmp), subsets, heads, keyMasked, q2k.idx, q2k.mask);
@@ -2791,6 +2879,7 @@ inline void packAtomPairLogitsMMA(const std::vector<float*>& logits, const float
       }
       CK(cudaMemcpyAsync(pl, tmp, copyBytes, cudaMemcpyDeviceToDevice, STREAM));
     }
+#endif
     return;
   }
   for (float* pl : logits) {
@@ -2945,9 +3034,21 @@ inline EncoderOut prepareEncoder(const std::string& E, const std::string& refPre
   // (helixfold3 rotates its DIFFUSION atom stacks' q and k by their slots; its input embedder's are not)
   o.slotRope = M.flag("trunk.dialect.seqIndexRope") && E == "diffusion.encoder";
   // (the MMA kernel's packed layout; helixfold3's slot-rotated stacks take the plain kernel, which reads them unpacked)
+#if LF_ATOM_ZQK90
+  std::vector<const half*> pStatics;
+  std::vector<const uint8_t*> qMasks;
+  if (!o.slotRope)
+    packAtomPairLogitsMMA(logits, o.qMask, o.kMask, sh.subsets, o.heads, o.D, sh.queries, sh.keys, o.keyMasked,
+                          E, &pStatics, &qMasks);
+  for (int b = 0; b < nblocks; ++b)
+    o.blocks.push_back(prepareAtomBlock(E + ".blocks." + std::to_string(b), o.qCond, qRows, C, logits[b],
+                                        (size_t)b < pStatics.size() ? pStatics[b] : nullptr,
+                                        (size_t)b < qMasks.size() ? qMasks[b] : nullptr));
+#else
   if (!o.slotRope) packAtomPairLogitsMMA(logits, o.qMask, o.kMask, sh.subsets, o.heads, o.D, sh.queries, sh.keys, o.keyMasked);
   for (int b = 0; b < nblocks; ++b)
     o.blocks.push_back(prepareAtomBlock(E + ".blocks." + std::to_string(b), o.qCond, qRows, C, logits[b]));
+#endif
   return o;
 }
 // rf3's chirality signal: per atom, d/dx of sum over its centres of (improper dihedral - ideal)^2,

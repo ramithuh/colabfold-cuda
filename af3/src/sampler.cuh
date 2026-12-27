@@ -1084,6 +1084,15 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       stepTab[step - 1] = { (float)injected, (float)coef };
     }
     // Step 1 eagerly (allocates every denoiser buffer).
+#if defined(LF_AF3_MAIN_TU) && LF_ATOM_ZQK90
+    atomatt90::zqk::ActiveGuard atomZqkGuard;
+    const int zqkSplitAt = steps / 2;
+    const bool twoPhaseAtomZqk = (ns == 5) && (steps >= atomatt90::zqk::MIN_STEPS) && (zqkSplitAt > 1) &&
+                                 (dfOpt->n >= atomatt90::zqk::MIN_TOKENS) &&
+                                 !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                                 !dfOpt->enc.blocks.empty() && (dfOpt->enc.blocks[0].pAtomStatic != nullptr);
+    atomatt90::zqk::ACTIVE = twoPhaseAtomZqk;
+#endif
     centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot, dSeeds, ns, 1u, stepTab[0].injected, atoms);
     const float* d1 = denoiseFn(dNoisy, tHats[0], dLevels);
     if (!dfOpt->preWanted.empty() && dfOpt->calls >= 1) {
@@ -1210,6 +1219,37 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       // (each step's last kernel sets the condition to "step index < stopAt": the head loop stops after headSteps steps and
       // leaves the index where the long loop takes over; within a long body only the last step can reach `steps`)
       cudaGraphExec_t headExec = nullptr;
+#if defined(LF_AF3_MAIN_TU) && LF_ATOM_ZQK90
+      if (twoPhaseAtomZqk) {
+        const int splitAt = zqkSplitAt;
+        const int p1Steps = splitAt - 1;
+        const int p2Steps = steps - splitAt;
+        cudaGraphExec_t p1HeadExec = nullptr, p1MainExec = nullptr, p2HeadExec = nullptr;
+        // Phase 1 (steps 1..splitAt-1): early Zero-QK + 32x32 quarter-skip + 50% atomfq90 QKV cut.
+        atomatt90::zqk::ACTIVE = true;
+        if (p1Steps > 0) {
+          const int p1Head = (unroll > 1 && p1Steps >= 2 * unroll) ? (p1Steps % unroll + unroll) : p1Steps;
+          if (p1Head > 0) { p1HeadExec = buildLoop(1 + p1Head, 1); CK(cudaGraphLaunch(p1HeadExec, STREAM)); }
+          if (1 + p1Head < splitAt) { p1MainExec = buildLoop(splitAt, unroll); CK(cudaGraphLaunch(p1MainExec, STREAM)); }
+        }
+        // Phase 2 (steps splitAt..steps-1): full-QK + 32x32 quarter-skip (capture hides behind Phase 1).
+        atomatt90::zqk::ACTIVE = false;
+        if (p2Steps > 0) {
+          const int p2Head = (unroll > 1 && p2Steps >= unroll) ? (p2Steps % unroll) : p2Steps;
+          if (p2Head > 0) { p2HeadExec = buildLoop(splitAt + p2Head, 1); CK(cudaGraphLaunch(p2HeadExec, STREAM)); }
+          if (splitAt + p2Head < steps) {
+            dfOpt->graph = buildLoop(steps, unroll);
+            dfOpt->graphInput = nullptr;
+            CK(cudaGraphLaunch(dfOpt->graph, STREAM));
+          }
+        }
+        std::vector<float> positions = download(dX, all3);
+        if (p1HeadExec) CK(cudaGraphExecDestroy(p1HeadExec));
+        if (p1MainExec) CK(cudaGraphExecDestroy(p1MainExec));
+        if (p2HeadExec) CK(cudaGraphExecDestroy(p2HeadExec));
+        return positions;
+      }
+#endif
       if (headSteps) { headExec = buildLoop(1 + headSteps, 1); CK(cudaGraphLaunch(headExec, STREAM)); }
       dfOpt->graph = buildLoop(steps, unroll);
       dfOpt->graphInput = nullptr;
@@ -1222,6 +1262,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     // Fallback if precompute did not fit: finish step 1 and run steps 2..steps via normal loop.
     eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d1, stepTab[0].coef, all3);
     for (int step = 2; step <= steps; ++step) {
+#if defined(LF_AF3_MAIN_TU) && LF_ATOM_ZQK90
+      atomatt90::zqk::ACTIVE = twoPhaseAtomZqk && ((step - 1) < zqkSplitAt);
+#endif
       centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12, dSeeds, ns, (uint32_t)step, stepTab[step - 1].injected, atoms);
       const float* d = denoiseFn(dNoisy, tHats[step - 1], dLevels + step - 1);
       eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d, stepTab[step - 1].coef, all3);
@@ -1230,7 +1273,18 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   }
 #endif
   const float* pendingD = nullptr; float pendingCoef = 0.f;     // (the step before's Euler update, not yet applied)
+#if defined(LF_AF3_MAIN_TU) && LF_ATOM_ZQK90
+  atomatt90::zqk::ActiveGuard atomZqkHostGuard;
+  const int hostZqkSplitAt = steps / 2;
+  const bool hostAtomZqk = (ns == 5) && (steps >= atomatt90::zqk::MIN_STEPS) && (hostZqkSplitAt > 1) && dfOpt &&
+                           (dfOpt->n >= atomatt90::zqk::MIN_TOKENS) &&
+                           !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+                           !dfOpt->enc.blocks.empty() && (dfOpt->enc.blocks[0].pAtomStatic != nullptr);
+#endif
   for (int step = 1; step <= steps; ++step) {
+#if defined(LF_AF3_MAIN_TU) && LF_ATOM_ZQK90
+    atomatt90::zqk::ACTIVE = hostAtomZqk && ((step - 1) < hostZqkSplitAt);
+#endif
     double previous = levels[step - 1], level = levels[step], tHat = tHats[step - 1];
     // Zero nominal churn stays zero after tHat is rounded to float32.
     double injected = (level > gammaMin && gamma0 != 0)

@@ -23,6 +23,12 @@ static inline void pdlLaunch(K kernel, dim3 grid, dim3 block, size_t smem, Args&
 #define LF_ATOM90_TU 1
 #include "atomffn90ln.cuh"
 #include "atomatt90.cuh"
+#ifndef LF_ATOM_ZQK90
+#define LF_ATOM_ZQK90 1
+#endif
+#if LF_ATOM_ZQK90
+#include "atomatt90_zqk.cuh"
+#endif
 
 namespace affn90 {
 
@@ -532,3 +538,71 @@ void tu_launchAtomWin6(const half* qg, const float* qBias, const half* kvAtomAll
 }
 
 }  // namespace atomatt90
+#if LF_ATOM_ZQK90
+namespace atomatt90 {
+namespace zqk {
+
+namespace {
+struct TuCaptureRelaxed {
+  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+  bool on = false;
+  explicit TuCaptureRelaxed(cudaStream_t stream) {
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone) {
+      on = (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess);
+    }
+  }
+  ~TuCaptureRelaxed() { if (on) (void)cudaThreadExchangeStreamCaptureMode(&mode); }
+};
+}  // namespace
+
+void tu_launchAtomBuildMeta(const float* pl, const float* qMask, const float* kMask,
+                            uint8_t* qMaskOut, half* pStaticOut, int subsets,
+                            bool keyMasked, float deltaB, cudaStream_t stream) {
+  const dim3 grid(2u, (unsigned)subsets);
+  buildAtomZqkMetaK<<<grid, 128, 0, stream>>>(
+      pl, qMask, kMask, qMaskOut, reinterpret_cast<uint2*>(pStaticOut), subsets, keyMasked, deltaB);
+}
+
+void tu_launchAtomWin6Zqk(const half* qg, const float* qBias, const half* kvAtomAll, size_t q1,
+                          const half* plOrPStatic, const uint8_t* atomQMask, half* out,
+                          int subsets, int ns, float scale, float outScale,
+                          int kBase, int kLo, int kHi, int wRows, unsigned* ovf,
+                          cudaStream_t stream, bool usePdl, bool useZqk) {
+  gStream = stream; gPdl = usePdl;
+  static LF_TLS bool attr = false;
+  if (!attr) {
+    TuCaptureRelaxed relax(stream);
+    CK(cudaFuncSetAttribute(atomAttWin6ZeroQkQS90K, cudaFuncAttributeMaxDynamicSharedMemorySize, ATOM_ZQK_SMEM));
+    CK(cudaFuncSetAttribute(atomAttWin6ZeroQkQS90K, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+    CK(cudaFuncSetAttribute(atomAttWin6LateQS90K,   cudaFuncAttributeMaxDynamicSharedMemorySize, ATOM_LATEQS_SMEM));
+    CK(cudaFuncSetAttribute(atomAttWin6LateQS90K,   cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+    attr = true;
+  }
+  ZqkParams p{};
+  cuuint64_t dims[3] = { 256u, (cuuint64_t)wRows, (cuuint64_t)ns };
+  cuuint64_t strides[2] = { 512u, (cuuint64_t)q1 * 512u };
+  cuuint32_t box[3] = { 64u, 32u, 1u }, elem[3] = { 1u, 1u, 1u };
+  const CUresult r = lf_tu::tmaEncoder()(&p.mKvQ, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 3, const_cast<half*>(kvAtomAll),
+                                         dims, strides, box, elem, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                         CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+                                         CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  if (r != CUDA_SUCCESS) { fprintf(stderr, "atomatt90: quarter map encode err %d\n", (int)r); exit(1); }
+  p.qg = qg; p.qBias = qBias; p.plH = plOrPStatic; p.qMask = atomQMask; p.out = out; p.ovf = ovf;
+  p.subsets = subsets; p.ns = ns; p.kBase = kBase; p.kLo = kLo; p.kHi = kHi;
+  p.scale = scale; p.outScale = outScale;
+
+  if (useZqk) {
+    const dim3 grid(2u, (unsigned)subsets);
+    if (usePdl) pdlLaunch(atomAttWin6ZeroQkQS90K, grid, dim3(128), (size_t)ATOM_ZQK_SMEM, p);
+    else atomAttWin6ZeroQkQS90K<<<grid, 128, ATOM_ZQK_SMEM, STREAM>>>(p);
+  } else {
+    const dim3 grid(2u, (unsigned)ns, (unsigned)subsets);
+    if (usePdl) pdlLaunch(atomAttWin6LateQS90K, grid, dim3(128), (size_t)ATOM_LATEQS_SMEM, p);
+    else atomAttWin6LateQS90K<<<grid, 128, ATOM_LATEQS_SMEM, STREAM>>>(p);
+  }
+}
+
+}  // namespace zqk
+}  // namespace atomatt90
+#endif  // LF_ATOM_ZQK90

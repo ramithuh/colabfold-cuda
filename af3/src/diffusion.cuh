@@ -5790,11 +5790,23 @@ inline DecoderCache prepareDecoder(const EncoderOut& enc) {
   }
   // (not for helixfold3's slot-rotated stacks: crossAttentionBlockT takes the plain kernel there, which reads the logits
   // unpacked - packed, every half-precision fold read a scrambled pair bias, denoise 7.7e-2 against the oracle)
+#if LF_ATOM_ZQK90
+  std::vector<const half*> pStatics;
+  std::vector<const uint8_t*> qMasks;
+  if (!enc.slotRope)
+    packAtomPairLogitsMMA(logits, enc.qMask, enc.kMask, sh.subsets, d.heads, d.D, sh.queries, sh.keys,
+                          M.flag(Dd + ".blocks.0.keyMaskedAtomAttention"), Dd, &pStatics, &qMasks);
+  for (int b = 0; b < nblocks; ++b)
+    d.blocks.push_back(prepareAtomBlock(Dd + ".blocks." + std::to_string(b), cond, qRows, d.C, logits[b],
+                                        (size_t)b < pStatics.size() ? pStatics[b] : nullptr,
+                                        (size_t)b < qMasks.size() ? qMasks[b] : nullptr));
+#else
   if (!enc.slotRope)
     packAtomPairLogitsMMA(logits, enc.qMask, enc.kMask, sh.subsets, d.heads, d.D, sh.queries, sh.keys,
                           M.flag(Dd + ".blocks.0.keyMaskedAtomAttention"));
   for (int b = 0; b < nblocks; ++b)
     d.blocks.push_back(prepareAtomBlock(Dd + ".blocks." + std::to_string(b), cond, qRows, d.C, logits[b]));
+#endif
   return d;
 }
 // Step-boundary fusion hooks (AF3_STEP_FUSE=1): let sampler.cuh's while-loop fuse scalePositionsK into
@@ -5976,6 +5988,9 @@ struct DiffusionFold {
   int n;
   EncoderOut enc; DecoderCache dec;
   cudaGraphExec_t graph = nullptr; const float* graphInput = nullptr; int calls = 0, graphNs = 0;
+#if LF_ATOM_ZQK90
+  bool graphAtomZqk = false;
+#endif
   const float* eagerInput = nullptr; int eagerNs = 0;   // the shape the last eager (allocating) call ran at
   // every step's single conditioning and its embedding projection, computed in one batch before
   // sampling (precomputeConditioning) - a step only copies its slices in
@@ -6781,7 +6796,12 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
     f.eagerInput = positionsNoisy; f.eagerNs = NS;
     return denoiseCore(f, positionsNoisy, noiseLevel);
   }
+#if defined(LF_AF3_MAIN_TU) && LF_ATOM_ZQK90
+  const bool atomZqkNow = atomatt90::zqk::ACTIVE;
+  if (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs || atomZqkNow != f.graphAtomZqk) {
+#else
   if (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs) {     // (a batch of another size: its own graph)
+#endif
     if (f.graph) CK(cudaGraphExecDestroy(f.graph));
     cudaGraph_t g;
     pdlClearPack();
@@ -6791,6 +6811,9 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
     CK(cudaGraphInstantiate(&f.graph, g, 0));
     CK(cudaGraphDestroy(g));
     f.graphInput = positionsNoisy; f.graphNs = NS;
+#if defined(LF_AF3_MAIN_TU) && LF_ATOM_ZQK90
+    f.graphAtomZqk = atomZqkNow;
+#endif
   }
   CK(cudaGraphLaunch(f.graph, STREAM));
   return scratch<float>("dn.out", (size_t)f.n * (int)M.meta("batch.dense") * 3 * NS);

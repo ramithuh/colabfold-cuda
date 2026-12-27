@@ -82,8 +82,16 @@ inline bool takes(size_t A, size_t q1) {
   return LF_ATOM_FQ_LONG && tri90::smCount() == 132 && (A + 79) / 80 > 2 * 132;
 }
 #endif
+#ifndef LF_ATOM_ZQK90
+#define LF_ATOM_ZQK90 1
+#endif
+#if LF_ATOM_ZQK90
+void tu_launchStart(const QkvStParams& p, int src, bool fresh, cudaStream_t stream, bool usePdl, bool zqk = false);
+void tu_launchFfnQkv(const LnQParams& p, bool fresh, cudaStream_t stream, bool usePdl, bool zqk = false);
+#else
 void tu_launchStart(const QkvStParams& p, int src, bool fresh, cudaStream_t stream, bool usePdl);
 void tu_launchFfnQkv(const LnQParams& p, bool fresh, cudaStream_t stream, bool usePdl);
+#endif
 void tu_launchFfnLast(const LnParams& p, bool fresh, cudaStream_t stream, bool usePdl);
 
 #if defined(LF_ATOM90_TU)
@@ -139,7 +147,11 @@ __device__ __forceinline__ uint32_t pack2q(float lo, float hi) {
 // SRC 1: the decoder start (broadcastSkip2DK: act = (proj[token] + skip) * qMask),
 // then the start kernels' one-pass LayerNorm and the two conditioned rows, written straight into the tiles (and act to
 // memory, as the start kernel wrote it). The same expressions in the same order as the two kernels it replaces.
+#if LF_ATOM_ZQK90
+template <int SRC, bool COND16 = false, bool ACT16_OUT = false, bool SKIP16 = false, bool E8 = false, bool ZQK = false>
+#else
 template <int SRC, bool COND16 = false, bool ACT16_OUT = false, bool SKIP16 = false, bool E8 = false>
+#endif
 __global__ void __launch_bounds__(512, 1) atomQkvSt90LnK(const __grid_constant__ QkvStParams p) {
 #if LF_TRI90
   constexpr bool PRE_NORMED = false, FAST64 = true, S5 = true, G306B = true, ACT16_IN = false;
@@ -156,6 +168,9 @@ __global__ void __launch_bounds__(512, 1) atomQkvSt90LnK(const __grid_constant__
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
 #pragma unroll
     for (int s = 0; s < 4; ++s) {
+#if LF_ATOM_ZQK90
+      if constexpr (ZQK) { if ((s & 1) == 0) continue; }
+#endif
       const uint32_t st = su(sW + s * WUP_B);
       if constexpr (E8) {
         barExpect(full + s, 16384u);
@@ -471,6 +486,9 @@ __global__ void __launch_bounds__(512, 1) atomQkvSt90LnK(const __grid_constant__
   }
   asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
   __syncthreads();
+#if LF_ATOM_ZQK90
+  if constexpr (ZQK) { if ((wg & 1) == 0) return; }
+#endif
 
   barWait(full + wg, 0);
   const uint32_t sX_u = su(wg < 2 ? sXq : sXk);
@@ -1177,7 +1195,11 @@ __global__ void __launch_bounds__(384, 1) atomFfn90LnK(const __grid_constant__ L
 // stored are normed (q and k AdaLN) from the registers, and the two warpgroups run the four projections (WG0: Q then K,
 // WG1: gate then V). The Qkv weights ride the Ffn's staging ring: Q / gate / K / V at 80 / 112 / 144 / 176 KiB, asked for
 // as slots 1, 2, 3 are drained. Same arithmetic, the same rounding points and the same stores as the two kernels.
+#if LF_ATOM_ZQK90
+template <bool ACT16_IN, bool ZQK = false>
+#else
 template <bool ACT16_IN>
+#endif
 __global__ void __launch_bounds__(384, 1) atomFfnQkv90LnK(const __grid_constant__ LnQParams p) {
   // (ChatGPT #686: the launcher fuses only calls without out / act16Out, so their store arms are dropped here)
   constexpr bool HAS_OUT = false, HAS_ACT16 = false;
@@ -1233,6 +1255,18 @@ __global__ void __launch_bounds__(384, 1) atomFfnQkv90LnK(const __grid_constant_
       }
       {   // the next Qkv's weights into the drained slots (slot 1 = chunk 0, slot 2 = chunk 1, slot 3 = chunk 2)
         const uint32_t wq0 = su(smem) + (uint32_t)QW_O;
+#if LF_ATOM_ZQK90
+        if constexpr (ZQK) {
+          barWait(empty + 1, 0);
+          barExpect(fullQ + 0, WUP_B);
+          tma3(wq0, &p.tm_w, fullQ + 0, 0, 0, 1);
+          tma3(wq0 + 16384u, &p.tm_w, fullQ + 0, 64, 0, 1);
+          barWait(empty + 2, 0);
+          barExpect(fullQ + 1, WUP_B);
+          tma3(wq0 + 32768u, &p.tm_w, fullQ + 1, 0, 0, 3);
+          tma3(wq0 + 49152u, &p.tm_w, fullQ + 1, 64, 0, 3);
+        } else {
+#endif
         barWait(empty + 1, 0);
         barExpect(fullQ + 0, WUP_B);
         tma3(wq0, &p.tm_w, fullQ + 0, 0, 0, 0);
@@ -1248,6 +1282,9 @@ __global__ void __launch_bounds__(384, 1) atomFfnQkv90LnK(const __grid_constant_
         barExpect(fullQ + 3, WUP_B);
         tma3(wq0 + 98304u, &p.tm_w, fullQ + 3, 0, 0, 3);
         tma3(wq0 + 114688u, &p.tm_w, fullQ + 3, 64, 0, 3);
+#if LF_ATOM_ZQK90
+        }
+#endif
       }
     }
     return;
@@ -1817,12 +1854,22 @@ __global__ void __launch_bounds__(384, 1) atomFfnQkv90LnK(const __grid_constant_
         storeQk(std::integral_constant<int, 6>{}); storeQk(std::integral_constant<int, 7>{});
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         asm volatile("barrier.cta.sync 1, 256;\n" ::: "memory");
+#if LF_ATOM_ZQK90
+#pragma unroll
+        for (int j = 0; j < (ZQK ? 1 : 2); ++j) {
+          const int sl = ZQK ? (1 + 2 * wg) : (wg + 2 * j);  // (ZQK: wg0 = gate [1], wg1 = V [3])
+          const int barIdx = ZQK ? wg : sl;
+          uint8_t* sWq = smem + QW_O + barIdx * WUP_B;
+          const uint32_t xu = su((ZQK ? wg : j) ? sXk : sXq), wu = su(sWq);
+          barWait(fullQ + barIdx, 0);
+#else
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
           const int sl = wg + 2 * j;                 // (the weight slice: 0 Q, 1 gate, 2 K, 3 V)
           uint8_t* sWq = smem + QW_O + sl * WUP_B;
           const uint32_t xu = su(j ? sXk : sXq), wu = su(sWq);
           barWait(fullQ + sl, 0);
+#endif
           float acc[64];
           fenceF(acc);
           asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
@@ -2377,7 +2424,11 @@ struct Q2Lay {
 static_assert(2 * (Q2Lay::SMEM + 1024) <= 233472, "atomQkv90Ln2K shared memory");
 
 // atomQkvSt90Ln2K (fable 12-21, #545b / #545c; gemini #588 COND16/ACT16_OUT/SKIP16/E8): atomQkvSt90LnK at two blocks an SM
+#if LF_ATOM_ZQK90
+template <int SRC, bool COND16 = false, bool ACT16_OUT = false, bool SKIP16 = false, bool E8 = false, bool ZQK = false>
+#else
 template <int SRC, bool COND16 = false, bool ACT16_OUT = false, bool SKIP16 = false, bool E8 = false>
+#endif
 __global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant__ QkvStParams p) {
 #if LF_TRI90
   constexpr bool PRE_NORMED = false, ACT16_IN = false;
@@ -2402,8 +2453,14 @@ __global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant_
         tma3(st, &p.tm_w, full + s, 0, 0, s);
         tma3(st + 16384u, &p.tm_w, full + s, 0, 0, 2 + s);
       } else {
+#if LF_ATOM_ZQK90
+        const int slice = ZQK ? (1 + 2 * s) : s;
+        tma3(st, &p.tm_w, full + s, 0, 0, slice);
+        tma3(st + 16384u, &p.tm_w, full + s, 64, 0, slice);
+#else
         tma3(st, &p.tm_w, full + s, 0, 0, s);
         tma3(st + 16384u, &p.tm_w, full + s, 64, 0, s);
+#endif
       }
     }
   }
@@ -2646,8 +2703,13 @@ __global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant_
   const int wiw = warp & 3, g = lane >> 2, q = lane & 3;
   const int rA = wiw * 16 + g, rB = rA + 8;
   uint8_t* stg = smem + (wg ? 0 : Q2Lay::O_S);          // warpgroup 0: the spare tile; warpgroup 1: Xq, dead after the first pair
+#if LF_ATOM_ZQK90
+  auto stageAndStore = [&](half* dstBase, int forcedColOff = -1) __attribute__((always_inline)) {
+    const int colOff = (forcedColOff >= 0) ? forcedColOff : (wg * 128);
+#else
   auto stageAndStore = [&](half* dstBase) __attribute__((always_inline)) {
     const int colOff = wg * 128;
+#endif
     uint32_t* myOut32 = reinterpret_cast<uint32_t*>(stg);
     const uint4* myOutU4 = reinterpret_cast<const uint4*>(stg);
 #pragma unroll
@@ -2682,6 +2744,15 @@ __global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant_
     }
   };
 
+#if LF_ATOM_ZQK90
+  if constexpr (ZQK && !E8) {
+    // Single parallel pass: wg0 computes Gate (W_g * sXq -> p.qg + 128), wg1 computes V (W_v * sXk -> p.kv + 128).
+    barWait(full + wg, 0);
+    product(wg ? su(sXk) : su(sXq), 0u);
+    __syncthreads();
+    stageAndStore(wg ? p.kv : p.qg, 128);
+  } else {
+#endif
   // first pair: q (warpgroup 0) and g (warpgroup 1) from Xq
   barWait(full + wg, 0);
   product(su(sXq), 0u);
@@ -2699,6 +2770,9 @@ __global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant_
   product(su(sXk), E8 ? 16384u : 0u);
   __syncwarp();   // the warp's row stores of the first output are issued
   stageAndStore(p.kv);
+#if LF_ATOM_ZQK90
+  }
+#endif
 #else
   if (threadIdx.x == 0) __trap();
 #endif
@@ -2711,7 +2785,11 @@ __global__ void __launch_bounds__(256, 2) atomQkvSt90Ln2K(const __grid_constant_
 // sums there, warpgroup 0's weights at 80 KiB (slot 1, free after chunk 2: asked for then), warpgroup 1's at 48 KiB
 // (slot 0's down third + slot 1's head, free after chunk 3), warpgroup 0's output stage at 32 KiB. Two blocks an SM, 256
 // threads, 114,752 B as before. Same arithmetic, rounding points and stores as the two kernels.
+#if LF_ATOM_ZQK90
+template <bool ACT16_IN, bool E8, bool ZQK = false>
+#else
 template <bool ACT16_IN, bool E8>
+#endif
 __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant__ LnQParams p) {
   // (ChatGPT #686: the launcher fuses only calls without out / act16Out, so their store arms are dropped here)
   constexpr bool HAS_OUT = false, HAS_ACT16 = false;
@@ -3068,8 +3146,14 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
           tma3(wq, &p.tm_w, fullQ + w, 0, 0, w);
           tma3(wq + 16384u, &p.tm_w, fullQ + w, 0, 0, 2 + w);
         } else {                       // W_q / W_g; W_k / W_v follow when the first product is done
+#if LF_ATOM_ZQK90
+          const int slice = ZQK ? (1 + 2 * w) : w;
+          tma3(wq, &p.tm_w, fullQ + w, 0, 0, slice);
+          tma3(wq + 16384u, &p.tm_w, fullQ + w, 64, 0, slice);
+#else
           tma3(wq, &p.tm_w, fullQ + w, 0, 0, w);
           tma3(wq + 16384u, &p.tm_w, fullQ + w, 64, 0, w);
+#endif
         }
       }
     }
@@ -3254,8 +3338,13 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
         const int wiw = cwarp & 3, g = lane >> 2, q = lane & 3;
         const int rA = wiw * 16 + g, rB = rA + 8;
         uint8_t* stg = smem + (wg ? 0 : QS_O);                // warpgroup 0: the spare tile; warpgroup 1: Xq, dead after the first pair
+#if LF_ATOM_ZQK90
+        auto stageAndStore = [&](half* dstBase, int forcedColOff = -1) __attribute__((always_inline)) {
+          const int colOff = (forcedColOff >= 0) ? forcedColOff : (tid & 128);
+#else
         auto stageAndStore = [&](half* dstBase) __attribute__((always_inline)) {
           const int colOff = tid & 128;       // (= wg * 128; chatgpt: from tid it costs no spilled word in the f16 form)
+#endif
           uint32_t* myOut32 = reinterpret_cast<uint32_t*>(stg);
           const uint4* myOutU4 = reinterpret_cast<const uint4*>(stg);
 #pragma unroll
@@ -3290,6 +3379,15 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
           }
         };
 
+#if LF_ATOM_ZQK90
+        if constexpr (ZQK && !E8) {
+          // Single parallel pass: wg0 computes Gate (W_g * sXq -> p.qg + 128), wg1 computes V (W_v * sXk -> p.kv + 128).
+          barWait(fullQ + wg, 0);
+          product(wg ? su(sXk) : su(sXq), 0u);
+          __syncthreads();
+          stageAndStore(wg ? p.kv : p.qg, 128);
+        } else {
+#endif
         // first pair: q (warpgroup 0) and g (warpgroup 1) from Xq
         barWait(fullQ + wg, 0);
         product(su(sXq), 0u);
@@ -3307,6 +3405,9 @@ __global__ void __launch_bounds__(256, 2) atomFfnQkv90Ln2K(const __grid_constant
         product(su(sXk), E8 ? 16384u : 0u);
         __syncwarp();   // the warp's row stores of the first output are issued
         stageAndStore(p.kv);
+#if LF_ATOM_ZQK90
+        }
+#endif
       }
     } else {
 #pragma unroll
@@ -3331,11 +3432,27 @@ inline bool twoAnSm(int A) {
   static const int sms = [] { int d, n; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d)); return n; }();
   return (A + 63) / 64 > sms;
 }
+#if LF_ATOM_ZQK90
+struct FqCaptureRelaxed {
+  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+  bool on = false;
+  explicit FqCaptureRelaxed(cudaStream_t stream) {
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone) {
+      on = (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess);
+    }
+  }
+  ~FqCaptureRelaxed() { if (on) (void)cudaThreadExchangeStreamCaptureMode(&mode); }
+};
+#endif
 template <class K, class P>
 inline void go(K k, int A, int threads, size_t smem, bool carve, bool fresh, const P& p) {
   static LF_TLS std::map<const void*, bool> ready;
   bool& r = ready[reinterpret_cast<const void*>(k)];
   if (!r) {
+#if LF_ATOM_ZQK90
+    FqCaptureRelaxed relax(STREAM);
+#endif
     CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
     if (carve) CK(cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
     r = true;
@@ -3344,6 +3461,64 @@ inline void go(K k, int A, int threads, size_t smem, bool carve, bool fresh, con
   if (!fresh) pdlLaunch(k, grid, dim3((unsigned)threads), smem, p);
   else k<<<grid, threads, smem, STREAM>>>(p);
 }
+#if LF_ATOM_ZQK90
+template <class K>
+inline void setFqAttr(K k, size_t smem, bool carve) {
+  CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+  if (carve) CK(cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+}
+inline void preRegAllFqAttrs(cudaStream_t stream) {
+  static LF_TLS bool done = false;
+  if (done) return;
+  FqCaptureRelaxed relax(stream);
+  setFqAttr(atomQkvSt90Ln2K<0, true, true, false, false, false>, (size_t)Q2Lay::SMEM, true);
+  setFqAttr(atomQkvSt90Ln2K<1, true, true, false, false, false>, (size_t)Q2Lay::SMEM, true);
+  setFqAttr(atomQkvSt90Ln2K<0, true, true, false, false, true>,  (size_t)Q2Lay::SMEM, true);
+  setFqAttr(atomQkvSt90Ln2K<1, true, true, false, false, true>,  (size_t)Q2Lay::SMEM, true);
+  setFqAttr(atomQkvSt90LnK<0, true, true, false, false, false>,  (size_t)Q4LN_SMEM, false);
+  setFqAttr(atomQkvSt90LnK<1, true, true, false, false, false>,  (size_t)Q4LN_SMEM, false);
+  setFqAttr(atomQkvSt90LnK<0, true, true, false, false, true>,   (size_t)Q4LN_SMEM, false);
+  setFqAttr(atomQkvSt90LnK<1, true, true, false, false, true>,   (size_t)Q4LN_SMEM, false);
+  setFqAttr(atomFfnQkv90Ln2K<true, false, false>, (size_t)Ln2Lay::SMEM, true);
+  setFqAttr(atomFfnQkv90Ln2K<true, false, true>,  (size_t)Ln2Lay::SMEM, true);
+  setFqAttr(atomFfnQkv90LnK<true, false>, (size_t)(SX_B + 4 * STG_B + 256 + SX_B), false);
+  setFqAttr(atomFfnQkv90LnK<true, true>,  (size_t)(SX_B + 4 * STG_B + 256 + SX_B), false);
+  done = true;
+}
+void tu_launchStart(const QkvStParams& p, int src, bool fresh, cudaStream_t stream, bool usePdl, bool zqk) {
+  gStream = stream; gPdl = usePdl;
+  preRegAllFqAttrs(stream);
+  if (twoAnSm(p.A)) {
+    if (zqk) {
+      if (src == 0) go(atomQkvSt90Ln2K<0, true, true, false, false, true>, p.A, Q2Lay::THREADS, (size_t)Q2Lay::SMEM, true, fresh, p);
+      else          go(atomQkvSt90Ln2K<1, true, true, false, false, true>, p.A, Q2Lay::THREADS, (size_t)Q2Lay::SMEM, true, fresh, p);
+    } else {
+      if (src == 0) go(atomQkvSt90Ln2K<0, true, true>, p.A, Q2Lay::THREADS, (size_t)Q2Lay::SMEM, true, fresh, p);
+      else          go(atomQkvSt90Ln2K<1, true, true>, p.A, Q2Lay::THREADS, (size_t)Q2Lay::SMEM, true, fresh, p);
+    }
+  } else {
+    if (zqk) {
+      if (src == 0) go(atomQkvSt90LnK<0, true, true, false, false, true>, p.A, 512, (size_t)Q4LN_SMEM, false, fresh, p);
+      else          go(atomQkvSt90LnK<1, true, true, false, false, true>, p.A, 512, (size_t)Q4LN_SMEM, false, fresh, p);
+    } else {
+      if (src == 0) go(atomQkvSt90LnK<0, true, true>, p.A, 512, (size_t)Q4LN_SMEM, false, fresh, p);
+      else          go(atomQkvSt90LnK<1, true, true>, p.A, 512, (size_t)Q4LN_SMEM, false, fresh, p);
+    }
+  }
+}
+constexpr size_t FFN_SMEM = SX_B + 4 * STG_B + 256 + SX_B;
+void tu_launchFfnQkv(const LnQParams& p, bool fresh, cudaStream_t stream, bool usePdl, bool zqk) {
+  gStream = stream; gPdl = usePdl;
+  preRegAllFqAttrs(stream);
+  if (twoAnSm(p.A)) {
+    if (zqk) go(atomFfnQkv90Ln2K<true, false, true>,  p.A, Ln2Lay::THREADS, (size_t)Ln2Lay::SMEM, true, fresh, p);
+    else     go(atomFfnQkv90Ln2K<true, false, false>, p.A, Ln2Lay::THREADS, (size_t)Ln2Lay::SMEM, true, fresh, p);
+  } else {
+    if (zqk) go(atomFfnQkv90LnK<true, true>,  p.A, 384, FFN_SMEM, false, fresh, p);
+    else     go(atomFfnQkv90LnK<true, false>, p.A, 384, FFN_SMEM, false, fresh, p);
+  }
+}
+#else
 void tu_launchStart(const QkvStParams& p, int src, bool fresh, cudaStream_t stream, bool usePdl) {
   gStream = stream; gPdl = usePdl;
   if (twoAnSm(p.A)) {
@@ -3360,6 +3535,7 @@ void tu_launchFfnQkv(const LnQParams& p, bool fresh, cudaStream_t stream, bool u
   if (twoAnSm(p.A)) go(atomFfnQkv90Ln2K<true, false>, p.A, Ln2Lay::THREADS, (size_t)Ln2Lay::SMEM, true, fresh, p);
   else              go(atomFfnQkv90LnK<true>, p.A, 384, FFN_SMEM, false, fresh, p);
 }
+#endif
 void tu_launchFfnLast(const LnParams& p, bool fresh, cudaStream_t stream, bool usePdl) {
   gStream = stream; gPdl = usePdl;
   if (twoAnSm(p.A)) go(atomFfn90Ln2K<true, true, true, false>, p.A, Ln2Lay::THREADS, (size_t)Ln2Lay::SMEM, true, fresh, p);
