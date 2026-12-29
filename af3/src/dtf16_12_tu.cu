@@ -6,6 +6,7 @@
 #include "dtf16_12.h"
 #if LF_DT_F16_SM12
 #include <cuda.h>
+#include <climits>
 #include <cstdint>
 #include <cstring>
 
@@ -131,7 +132,12 @@ dtF16Gemm12K(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
   constexpr int A_BYTES = BM * BK, B_BYTES = BN * BK, STG = A_BYTES + B_BYTES;
   constexpr int PITCH = WN * 2 + 16;
   constexpr uint32_t ALIGN = 512u;
+#if LF_DT_F16_FORK_SM12
+  constexpr int EPI_MT = (MT <= 4) ? MT : 3;
+  static_assert(NT % 2 == 0 && WM % 16 == 0 && NW * EPI_MT * 16 * PITCH <= ST * STG, "tile/epilogue layout");
+#else
   static_assert(NT % 2 == 0 && WM % 16 == 0 && NW * WM * PITCH <= ST * STG, "tile/epilogue layout");
+#endif
   static_assert(gemmSmem<BM, BN, BK, ST>() <= 50176u, "multi-CTA sm_120/121 SMEM budget");
   extern __shared__ __align__(1024) uint8_t smraw[];
   const uint32_t s0 = su(smraw);
@@ -191,66 +197,134 @@ dtF16Gemm12K(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
     __syncwarp();
     mb_wait(bars + 8 * s, (uint32_t)((kt / ST) & 1));
     const uint32_t aT = sbase + (uint32_t)(s * STG), bT = aT + A_BYTES;
-    uint32_t aReg[2][MT][4], bReg[2][NT][2];
+#if LF_DT_F16_FORK_SM12
+    if constexpr (MT > 4) {
 #pragma unroll
-    for (int np = 0; np < NT; np += 2) {
-      uint32_t r[4]; ldsm4(r, bT + offB(np, 0));
-      bReg[0][np][0] = r[0]; bReg[0][np][1] = r[1]; bReg[0][np + 1][0] = r[2]; bReg[0][np + 1][1] = r[3];
-    }
-#pragma unroll
-    for (int mt = 0; mt < MT; ++mt) ldsm4(aReg[0][mt], aT + offA(mt, 0));
-#pragma unroll
-    for (int kk = 0; kk < KS; ++kk) {
-      const int cur = kk & 1, nxt = cur ^ 1;
-      if (kk + 1 < KS) {
+      for (int kk = 0; kk < KS; ++kk) {
+        uint32_t aReg1[MT][4], bReg1[NT][2];
 #pragma unroll
         for (int np = 0; np < NT; np += 2) {
-          uint32_t r[4]; ldsm4(r, bT + offB(np, kk + 1));
-          bReg[nxt][np][0] = r[0]; bReg[nxt][np][1] = r[1]; bReg[nxt][np + 1][0] = r[2]; bReg[nxt][np + 1][1] = r[3];
+          uint32_t r[4]; ldsm4(r, bT + offB(np, kk));
+          bReg1[np][0] = r[0]; bReg1[np][1] = r[1]; bReg1[np + 1][0] = r[2]; bReg1[np + 1][1] = r[3];
         }
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) ldsm4(aReg[nxt][mt], aT + offA(mt, kk + 1));
+        for (int mt = 0; mt < MT; ++mt) ldsm4(aReg1[mt], aT + offA(mt, kk));
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+          for (int nt = 0; nt < NT; ++nt) mf16(af[mt][nt], aReg1[mt], bReg1[nt][0], bReg1[nt][1]);
+      }
+    } else
+#endif
+    {
+      uint32_t aReg[2][MT][4], bReg[2][NT][2];
+#pragma unroll
+      for (int np = 0; np < NT; np += 2) {
+        uint32_t r[4]; ldsm4(r, bT + offB(np, 0));
+        bReg[0][np][0] = r[0]; bReg[0][np][1] = r[1]; bReg[0][np + 1][0] = r[2]; bReg[0][np + 1][1] = r[3];
       }
 #pragma unroll
-      for (int mt = 0; mt < MT; ++mt)
+      for (int mt = 0; mt < MT; ++mt) ldsm4(aReg[0][mt], aT + offA(mt, 0));
 #pragma unroll
-        for (int nt = 0; nt < NT; ++nt) mf16(af[mt][nt], aReg[cur][mt], bReg[cur][nt][0], bReg[cur][nt][1]);
+      for (int kk = 0; kk < KS; ++kk) {
+        const int cur = kk & 1, nxt = cur ^ 1;
+        if (kk + 1 < KS) {
+#pragma unroll
+          for (int np = 0; np < NT; np += 2) {
+            uint32_t r[4]; ldsm4(r, bT + offB(np, kk + 1));
+            bReg[nxt][np][0] = r[0]; bReg[nxt][np][1] = r[1]; bReg[nxt][np + 1][0] = r[2]; bReg[nxt][np + 1][1] = r[3];
+          }
+#pragma unroll
+          for (int mt = 0; mt < MT; ++mt) ldsm4(aReg[nxt][mt], aT + offA(mt, kk + 1));
+        }
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+          for (int nt = 0; nt < NT; ++nt) mf16(af[mt][nt], aReg[cur][mt], bReg[cur][nt][0], bReg[cur][nt][1]);
+      }
     }
     fence_async_smem();
     __syncwarp();
     if (lane == 0) mb_arrive(bars + 8 * (ST + s));
   }
 
-  uint32_t pk[MT][NT][2];
-  const bool scaleAlpha = (alpha != 1.f);
+#if LF_DT_F16_FORK_SM12
+  if constexpr (MT > 4) {
+    const bool scaleAlpha = (alpha != 1.f);
+    __syncthreads();
+    constexpr int EPI_ROWS = EPI_MT * 16;
+    constexpr int CPR = WN / 8;
+    const uint32_t sw = sbase + (uint32_t)(warp * EPI_ROWS * PITCH);
+    uint8_t* sgw = sg + warp * EPI_ROWS * PITCH;
+    auto flushChunk = [&](int mtBase, int mtCount) {
 #pragma unroll
-  for (int mt = 0; mt < MT; ++mt) {
+      for (int dm = 0; dm < EPI_MT; ++dm) {
+        if (dm < mtCount) {
+          const int mt = mtBase + dm;
+          uint32_t pkRow[NT][2];
 #pragma unroll
-    for (int nt = 0; nt < NT; ++nt) {
-      float x0 = af[mt][nt][0], y0 = af[mt][nt][1], x1 = af[mt][nt][2], y1 = af[mt][nt][3];
-      if (scaleAlpha) { x0 *= alpha; y0 *= alpha; x1 *= alpha; y1 *= alpha; }
-      const __half2 h0 = __floats2half2_rn(x0, y0);
-      const __half2 h1 = __floats2half2_rn(x1, y1);
-      memcpy(&pk[mt][nt][0], &h0, 4);
-      memcpy(&pk[mt][nt][1], &h1, 4);
+          for (int nt = 0; nt < NT; ++nt) {
+            float x0 = af[mt][nt][0], y0 = af[mt][nt][1], x1 = af[mt][nt][2], y1 = af[mt][nt][3];
+            if (scaleAlpha) { x0 *= alpha; y0 *= alpha; x1 *= alpha; y1 *= alpha; }
+            const __half2 h0 = __floats2half2_rn(x0, y0);
+            const __half2 h1 = __floats2half2_rn(x1, y1);
+            memcpy(&pkRow[nt][0], &h0, 4);
+            memcpy(&pkRow[nt][1], &h1, 4);
+          }
+#pragma unroll
+          for (int np = 0; np < NT; np += 2) {
+            const int mi = lane >> 3, row = dm * 16 + (mi & 1) * 8 + (lane & 7), cb = (np * 8 + (mi >> 1) * 8) * 2;
+            stsm4(sw + (uint32_t)(row * PITCH + cb), pkRow[np][0], pkRow[np][1], pkRow[np + 1][0], pkRow[np + 1][1]);
+          }
+        }
+      }
+      __syncwarp();
+      const int rowsChunk = mtCount * 16;
+      for (int i = lane; i < rowsChunk * CPR; i += 32) {
+        const int r = i / CPR, c = i % CPR, m = m0 + wm * WM + mtBase * 16 + r, n = n0 + wn * WN + c * 8;
+        if (m < M && n < N) {
+          const uint4 v = *reinterpret_cast<const uint4*>(sgw + r * PITCH + c * 16);
+          *reinterpret_cast<uint4*>(Y + (size_t)m * (size_t)ldy + (size_t)n) = v;
+        }
+      }
+      __syncwarp();
+    };
+    flushChunk(0, EPI_MT);
+    flushChunk(EPI_MT, MT - EPI_MT);
+  } else
+#endif
+  {
+    uint32_t pk[MT][NT][2];
+    const bool scaleAlpha = (alpha != 1.f);
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+      for (int nt = 0; nt < NT; ++nt) {
+        float x0 = af[mt][nt][0], y0 = af[mt][nt][1], x1 = af[mt][nt][2], y1 = af[mt][nt][3];
+        if (scaleAlpha) { x0 *= alpha; y0 *= alpha; x1 *= alpha; y1 *= alpha; }
+        const __half2 h0 = __floats2half2_rn(x0, y0);
+        const __half2 h1 = __floats2half2_rn(x1, y1);
+        memcpy(&pk[mt][nt][0], &h0, 4);
+        memcpy(&pk[mt][nt][1], &h1, 4);
+      }
     }
-  }
-  __syncthreads();
-  const uint32_t sw = sbase + (uint32_t)(warp * WM * PITCH);
+    __syncthreads();
+    const uint32_t sw = sbase + (uint32_t)(warp * WM * PITCH);
 #pragma unroll
-  for (int mt = 0; mt < MT; ++mt)
+    for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
-    for (int np = 0; np < NT; np += 2) {
-      const int mi = lane >> 3, row = mt * 16 + (mi & 1) * 8 + (lane & 7), cb = (np * 8 + (mi >> 1) * 8) * 2;
-      stsm4(sw + (uint32_t)(row * PITCH + cb), pk[mt][np][0], pk[mt][np][1], pk[mt][np + 1][0], pk[mt][np + 1][1]);
-    }
-  __syncwarp();
-  constexpr int CPR = WN / 8;
-  for (int i = lane; i < WM * CPR; i += 32) {
-    const int r = i / CPR, c = i % CPR, m = m0 + wm * WM + r, n = n0 + wn * WN + c * 8;
-    if (m < M && n < N) {
-      const uint4 v = *reinterpret_cast<const uint4*>(sg + warp * WM * PITCH + r * PITCH + c * 16);
-      *reinterpret_cast<uint4*>(Y + (size_t)m * (size_t)ldy + (size_t)n) = v;
+      for (int np = 0; np < NT; np += 2) {
+        const int mi = lane >> 3, row = mt * 16 + (mi & 1) * 8 + (lane & 7), cb = (np * 8 + (mi >> 1) * 8) * 2;
+        stsm4(sw + (uint32_t)(row * PITCH + cb), pk[mt][np][0], pk[mt][np][1], pk[mt][np + 1][0], pk[mt][np + 1][1]);
+      }
+    __syncwarp();
+    constexpr int CPR = WN / 8;
+    for (int i = lane; i < WM * CPR; i += 32) {
+      const int r = i / CPR, c = i % CPR, m = m0 + wm * WM + r, n = n0 + wn * WN + c * 8;
+      if (m < M && n < N) {
+        const uint4 v = *reinterpret_cast<const uint4*>(sg + warp * WM * PITCH + r * PITCH + c * 16);
+        *reinterpret_cast<uint4*>(Y + (size_t)m * (size_t)ldy + (size_t)n) = v;
+      }
     }
   }
 #else
@@ -262,6 +336,10 @@ static constexpr size_t SM_96x96_3C   = gemmSmem<96, 96, 64, 2>();   // 25,120 B
 static constexpr size_t SM_96x128_2C  = gemmSmem<96, 128, 64, 3>();  // 43,568 B (2 CTAs/SM)
 static constexpr size_t SM_64x128_3C  = gemmSmem<64, 128, 64, 2>();  // 25,120 B (3 CTAs/SM)
 static constexpr size_t SM_128x128_2C = gemmSmem<128, 128, 64, 3>(); // 49,712 B (2 CTAs/SM)
+#if LF_DT_F16_FORK_SM12
+static constexpr size_t SM_160x128_2C = gemmSmem<160, 128, 64, 2>(); // 37,408 B (2 CTAs/SM)
+static_assert(SM_160x128_2C <= 50176u, "sm_120/121 160x128 2-CTA SMEM budget");
+#endif
 static_assert(SM_96x96_3C <= 33792u && SM_64x128_3C <= 33792u &&
               SM_96x128_2C <= 50176u && SM_128x128_2C <= 50176u, "sm_120/121 SMEM budget");
 
@@ -301,6 +379,14 @@ bool ready() {
     (void)cudaGetLastError();
     return false;
   }
+#if LF_DT_F16_FORK_SM12
+  auto k4 = dtF16Gemm12K<160, 128, 2, 4, 2, 2, 4>;
+  if (cudaFuncGetAttributes(&a, k4) != cudaSuccess ||
+      cudaFuncSetAttribute(k4, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SM_160x128_2C) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+#endif
   return true;
 }
 
@@ -311,7 +397,12 @@ void packWeightSlice(const half* wInOut, half* wtOut, int K, int N, int ldw, int
   packSliceK<<<grid, 256, 0, stream>>>(wInOut, wtOut, K, N, ldw, colOff);
 }
 
+#if LF_DT_F16_FORK_SM12
+bool launchGemm(const half* X, const half* Wt, half* Y, int M, int N, int K, int ldy, float alpha, cudaStream_t stream,
+                bool concurrentFork) {
+#else
 bool launchGemm(const half* X, const half* Wt, half* Y, int M, int N, int K, int ldy, float alpha, cudaStream_t stream) {
+#endif
   if (!X || !Wt || !Y || M <= 0 || N <= 0 || K <= 0 || (K & 31) != 0 || (N & 7) != 0 ||
       ldy < N || (ldy & 7) != 0 || ((((uintptr_t)X | (uintptr_t)Wt | (uintptr_t)Y) & 15u) != 0))
     return false;
@@ -358,6 +449,23 @@ bool launchGemm(const half* X, const half* Wt, half* Y, int M, int N, int K, int
   if (c1 < best) { pick = 1; best = c1; }
   if (c2 < best) { pick = 2; best = c2; }
   if (c3 < best) { pick = 3; best = c3; }
+#if LF_DT_F16_FORK_SM12
+  const int t4 = ((M + 159) / 160) * ((N + 127) / 128);
+#if LF_DT_F16_WAVE12
+  const int c4 = wave12 ? waveCost2(t4, 225, 385) : waveCost2(t4, 240, 450);
+#else
+  const int c4 = waveCost2(t4, 240, 450);
+#endif
+  if (concurrentFork) {
+    // Keep 2-CTA/SM tiles (96x128, 128x128, 160x128: <= 49.7 KB SMEM, <= 128 regs) so 1 GEMM CTA co-resides
+    // cleanly on each SM beside concurrent 2-CTA/SM fg2r64 (48 KB) or glu80::upExact12 (45 KB) without 3-CTA slot flooding.
+    pick = 1; best = c1;
+    if (c3 < best) { pick = 3; best = c3; }
+    if (c4 < best) { pick = 4; best = c4; }
+  } else if (c4 < best) {
+    pick = 4; best = c4;
+  }
+#endif
 
   const int Kbytes = 2 * K;
   CUtensorMap tmA, tmB;
@@ -379,6 +487,14 @@ bool launchGemm(const half* X, const half* Wt, half* Y, int M, int N, int K, int
       return false;
     dtF16Gemm12K<64, 128, 2, 2, 2, 3, 4><<<(unsigned)t2, 128, SM_64x128_3C, stream>>>(
         tmA, tmB, Y, M, N, Kbytes, ldy, alpha);
+#if LF_DT_F16_FORK_SM12
+  } else if (pick == 4) {
+    if (!encode2D(&tmA, X, Kbytes, M, 160u, CU_TENSOR_MAP_L2_PROMOTION_L2_128B) ||
+        !encode2D(&tmB, Wt, Kbytes, N, 128u, CU_TENSOR_MAP_L2_PROMOTION_L2_256B))
+      return false;
+    dtF16Gemm12K<160, 128, 2, 4, 2, 2, 4><<<(unsigned)t4, 256, SM_160x128_2C, stream>>>(
+        tmA, tmB, Y, M, N, Kbytes, ldy, alpha);
+#endif
   } else {
     if (!encode2D(&tmA, X, Kbytes, M, 128u, CU_TENSOR_MAP_L2_PROMOTION_L2_128B) ||
         !encode2D(&tmB, Wt, Kbytes, N, 128u, CU_TENSOR_MAP_L2_PROMOTION_L2_256B))

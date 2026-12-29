@@ -38,12 +38,26 @@ inline bool ensureReady() {
 inline bool active() {
   const int cc = ccOf();
   if (cc != 120 && cc != 121) return false;
+#if !LF_DT_F16_FORK_SM12
   // (a smaller card keeps the cuBLASLt tiles timed for it, and the shapes where cuBLAS splits k: gemm16LtLinear)
   if (gemm16Sms() < LF_DT_F16_SM12_MIN_SMS) return false;
+#endif
   if (ptc::f16WeightDropBits(3) != 0) return false;
   if (!fitsSmem(49712u)) return false;
   return true;
 }
+
+#if LF_DT_F16_FORK_SM12
+// On <150-SM Blackwell (sm_121a DGX Spark GB10 48 SMs, sm_120a RTX PRO 4000 70 SMs), restrict strictly
+// to shapes where stock linear() / runQkvHybrid already uses splitk == 1 (common.cuh gemm16LtLinear),
+// avoiding rows < 1000 K == 1536 where cuBLAS Split-K changes last digits.
+inline bool cardShape0UlpOk(size_t rows, int K, int N) {
+  if (gemm16Sms() >= LF_DT_F16_SM12_MIN_SMS) return true;
+  if (rows >= 1000 && K >= 384 && N >= 768) return true;
+  if (ccOf() == 120 && LF_F16_TILES && K == 768 && ((N >= 1536 && rows >= 256) || (N == 768 && rows >= 400))) return true;
+  return false;
+}
+#endif
 
 inline const half* packedSlice(const half* wPtr, int K, int N, int ldw, int colOff) {
   using Key = std::tuple<const half*, int, int, int, int>;
@@ -88,10 +102,21 @@ inline bool runSlice(const half* X, const half* wPtr, half* Y, size_t rows, int 
   if (!ensureReady()) return false;
   const int sms = tri90::smCount();
   if (sms <= 0 || (((int)rows + 63) / 64) * ((N + 127) / 128) < (sms * 2) / 3) return false;
+#if LF_DT_F16_FORK_SM12
+  if (!cardShape0UlpOk(rows, K, N)) return false;
+  const int t128 = (((int)rows + 127) / 128) * ((N + 127) / 128);
+  if (CONCURRENT_FORK && (sms >= LF_DT_F16_SM12_MIN_SMS ? (rows < 1536 && t128 < 3 * sms) : (rows < 1000 || t128 < sms)))
+    return false;
+#else
   if (CONCURRENT_FORK && (((int)rows + 127) / 128) * ((N + 127) / 128) < 3 * sms) return false;
+#endif
   const half* wt = packedSlice(wPtr, K, N, ldw, colOff);
   if (!wt) return false;
+#if LF_DT_F16_FORK_SM12
+  const bool ran = launchGemm(X, wt, Y, (int)rows, N, K, ldy, alpha, STREAM, CONCURRENT_FORK);
+#else
   const bool ran = launchGemm(X, wt, Y, (int)rows, N, K, ldy, alpha, STREAM);
+#endif
   if (ran) CK(cudaGetLastError());
   return ran;
 }
@@ -108,11 +133,22 @@ inline bool run(const half* X, half* Y, size_t rows, int K, int N, const std::st
   if (!ensureReady()) return false;
   const int sms = tri90::smCount();
   if (sms <= 0 || (((int)rows + 63) / 64) * ((N + 127) / 128) < (sms * 2) / 3) return false;
+#if LF_DT_F16_FORK_SM12
+  if (!cardShape0UlpOk(rows, K, N)) return false;
+  const int t128 = (((int)rows + 127) / 128) * ((N + 127) / 128);
+  if (CONCURRENT_FORK && (sms >= LF_DT_F16_SM12_MIN_SMS ? (rows < 1536 && t128 < 3 * sms) : (rows < 1000 || t128 < sms)))
+    return false;
+#else
   if (CONCURRENT_FORK && (((int)rows + 127) / 128) * ((N + 127) / 128) < 3 * sms) return false;
+#endif
   const half* wPtr = Wh(wName);
   const half* wt = packedSlice(wPtr, K, N, N, 0);
   if (!wt) return false;
+#if LF_DT_F16_FORK_SM12
+  const bool ran = launchGemm(X, wt, Y, (int)rows, N, K, N, alpha, STREAM, CONCURRENT_FORK);
+#else
   const bool ran = launchGemm(X, wt, Y, (int)rows, N, K, N, alpha, STREAM);
+#endif
   if (ran) CK(cudaGetLastError());
   return ran;
 }
