@@ -51,10 +51,11 @@ inline bool active() {
 // On <150-SM Blackwell (sm_121a DGX Spark GB10 48 SMs, sm_120a RTX PRO 4000 70 SMs), restrict strictly
 // to shapes where stock linear() / runQkvHybrid already uses splitk == 1 (common.cuh gemm16LtLinear),
 // avoiding rows < 1000 K == 1536 where cuBLAS Split-K changes last digits.
-inline bool cardShape0UlpOk(size_t rows, int K, int N) {
+inline bool cardShape0UlpOk(size_t rows, int K, int N, bool allowLtShape) {
   if (gemm16Sms() >= LF_DT_F16_SM12_MIN_SMS) return true;
   if (rows >= 1000 && K >= 384 && N >= 768) return true;
-  if (ccOf() == 120 && LF_F16_TILES && K == 768 && ((N >= 1536 && rows >= 256) || (N == 768 && rows >= 400))) return true;
+  if (allowLtShape && ccOf() == 120 && LF_F16_TILES && LF_F16_LT && K == 768 &&
+      ((N >= 1536 && rows >= 256) || (N == 768 && rows >= 400))) return true;
   return false;
 }
 #endif
@@ -103,7 +104,7 @@ inline bool runSlice(const half* X, const half* wPtr, half* Y, size_t rows, int 
   const int sms = tri90::smCount();
   if (sms <= 0 || (((int)rows + 63) / 64) * ((N + 127) / 128) < (sms * 2) / 3) return false;
 #if LF_DT_F16_FORK_SM12
-  if (!cardShape0UlpOk(rows, K, N)) return false;
+  if (!cardShape0UlpOk(rows, K, N, false)) return false;
   const int t128 = (((int)rows + 127) / 128) * ((N + 127) / 128);
   if (CONCURRENT_FORK && (sms >= LF_DT_F16_SM12_MIN_SMS ? (rows < 1536 && t128 < 3 * sms) : (rows < 1000 || t128 < sms)))
     return false;
@@ -134,7 +135,7 @@ inline bool run(const half* X, half* Y, size_t rows, int K, int N, const std::st
   const int sms = tri90::smCount();
   if (sms <= 0 || (((int)rows + 63) / 64) * ((N + 127) / 128) < (sms * 2) / 3) return false;
 #if LF_DT_F16_FORK_SM12
-  if (!cardShape0UlpOk(rows, K, N)) return false;
+  if (!cardShape0UlpOk(rows, K, N, true)) return false;
   const int t128 = (((int)rows + 127) / 128) * ((N + 127) / 128);
   if (CONCURRENT_FORK && (sms >= LF_DT_F16_SM12_MIN_SMS ? (rows < 1536 && t128 < 3 * sms) : (rows < 1000 || t128 < sms)))
     return false;

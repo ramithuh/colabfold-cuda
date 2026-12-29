@@ -6,7 +6,6 @@
 #include "dtf16_12.h"
 #if LF_DT_F16_SM12
 #include <cuda.h>
-#include <climits>
 #include <cstdint>
 #include <cstring>
 
@@ -66,6 +65,18 @@ static int deviceSmCount() {
   }
   return sms;
 }
+#if LF_DT_F16_FORK_SM12
+static int deviceCc() {
+  int dev = 0, maj = 0, min = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return 0;
+  }
+  return maj * 10 + min;
+}
+#endif
 
 #if DTF16_12_DEV
 __device__ __forceinline__ uint32_t su(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
@@ -134,6 +145,7 @@ dtF16Gemm12K(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
   constexpr uint32_t ALIGN = 512u;
 #if LF_DT_F16_FORK_SM12
   constexpr int EPI_MT = (MT <= 4) ? MT : 3;
+  static_assert(MT <= 2 * EPI_MT, "dtf16_12 epilogue assumes at most 2 MT chunks");
   static_assert(NT % 2 == 0 && WM % 16 == 0 && NW * EPI_MT * 16 * PITCH <= ST * STG, "tile/epilogue layout");
 #else
   static_assert(NT % 2 == 0 && WM % 16 == 0 && NW * WM * PITCH <= ST * STG, "tile/epilogue layout");
@@ -451,19 +463,29 @@ bool launchGemm(const half* X, const half* Wt, half* Y, int M, int N, int K, int
   if (c3 < best) { pick = 3; best = c3; }
 #if LF_DT_F16_FORK_SM12
   const int t4 = ((M + 159) / 160) * ((N + 127) / 128);
-#if LF_DT_F16_WAVE12
-  const int c4 = wave12 ? waveCost2(t4, 225, 385) : waveCost2(t4, 240, 450);
-#else
-  const int c4 = waveCost2(t4, 240, 450);
-#endif
+  auto waveCost1 = [&](int tiles, int w1) -> int {
+    return ((tiles + sms - 1) / sms) * w1;
+  };
   if (concurrentFork) {
     // Keep 2-CTA/SM tiles (96x128, 128x128, 160x128: <= 49.7 KB SMEM, <= 128 regs) so 1 GEMM CTA co-resides
     // cleanly on each SM beside concurrent 2-CTA/SM fg2r64 (48 KB) or glu80::upExact12 (45 KB) without 3-CTA slot flooding.
-    pick = 1; best = c1;
-    if (c3 < best) { pick = 3; best = c3; }
+    // Score at 1 GEMM CTA/SM (waveCost1) since the second SM slot is held by the side-stream kernel.
+#if LF_DT_F16_WAVE12
+    const int f1 = wave12 ? waveCost1(t1, 150) : waveCost1(t1, 150);
+    const int f3 = wave12 ? waveCost1(t3, 185) : waveCost1(t3, 198);
+    const int f4 = wave12 ? waveCost1(t4, 225) : waveCost1(t4, 240);
+#else
+    const int f1 = waveCost1(t1, 150);
+    const int f3 = waveCost1(t3, 198);
+    const int f4 = waveCost1(t4, 240);
+#endif
+    pick = 1; best = f1;
+    if (f3 < best) { pick = 3; best = f3; }
+    if (f4 < best) { pick = 4; best = f4; }
+  } else if (deviceCc() == 121) {
+    // Gate non-fork 160x128 to sm_121 (GB10) until non-fork sm_120a (5090 / PRO 6000) timings are collected.
+    const int c4 = waveCost2(t4, 240, 450);
     if (c4 < best) { pick = 4; best = c4; }
-  } else if (c4 < best) {
-    pick = 4; best = c4;
   }
 #endif
 
