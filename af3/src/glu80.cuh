@@ -390,8 +390,13 @@ inline void upPlain(const half* xn, size_t rows, int C, int I, const std::string
 #define LF_DT_UPGLU_SM89 1
 #endif
 inline bool useExact12(int C, int I, size_t rows = 0) {
+#if LF_SM121_0ULP_UNLOCK
+  return LF_DT_UPGLU12 && (ccOf() == 120 || ccOf() == 121 || (LF_DT_UPGLU_SM89 && ccOf() == 89 && rows >= 2000)) &&
+         bf16Kernels() && C % 64 == 0 && I % 64 == 0;
+#else
   return LF_DT_UPGLU12 && (ccOf() == 120 || (LF_DT_UPGLU_SM89 && ccOf() == 89 && rows >= 2000)) &&
          bf16Kernels() && C % 64 == 0 && I % 64 == 0;
+#endif
 }
 // w: W1 [2I][C] (ptc::kMajor's)
 inline void upExact12(const half* xn, size_t rows, int C, int I, const half* w, half* gated) {

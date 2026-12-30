@@ -47,7 +47,7 @@ template <bool BIAS, bool FAT = false>
 __global__ void __launch_bounds__(FAT ? 512 : WARPS * 32, FAT ? 1 : 2) gridInPK(const __nv_bfloat16* __restrict__ pair, const float* __restrict__ lnScale,
     const float* __restrict__ lnOffset, const half* __restrict__ Wq, uint8_t* __restrict__ out, uint8_t* __restrict__ k8, uint8_t* __restrict__ vt8,
     int n, int row0, int rows, bool tr, const half* __restrict__ Wb, half* __restrict__ bias, int heads, int stride, bool swap, float q8s) {
-#if LF_GRID_IN_P12 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200      // (not LF_LN8's switch: this kernel has no other form)
+#if LF_GRID_IN_P12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_SM121_0ULP_UNLOCK && __CUDA_ARCH__ == 1210))      // (not LF_LN8's switch: this kernel has no other form)
   constexpr int NTH = WARPS * 32, KS = C / 16, CHUNKS = 3 * WQ / NC, ITEMS = CHUNKS + (BIAS ? 1 : 0);
   extern __shared__ __align__(16) unsigned char smem[];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
@@ -568,7 +568,11 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
 #endif
   const int sms = gemm16Sms();
   const bool hiLines = LF_GRID_LINES && LF_GRID_LINES_HI_SM12 && !LF_PAIR_FP16 && sms >= 170;
+#if LF_SM121_0ULP_UNLOCK
+  if ((ccOf() != 120 && ccOf() != 121) || !(sms < 114 || hiLines) || qs == 0.f || wlo != 0 || whi < rows || !kv8 || !vt8 || !fitsSmem(SMEM)) return false;
+#else
   if (ccOf() != 120 || !(sms < 114 || hiLines) || qs == 0.f || wlo != 0 || whi < rows || !kv8 || !vt8 || !fitsSmem(SMEM)) return false;
+#endif
   if (bias && (heads > 8 || stride % 8 || !Wb)) return false;
 #if LF_GRID_LINES
   if (!GRID_Q8.takesLines || !flash8LinesReady(n, 4)) return false;
@@ -578,10 +582,19 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
   if (ptx < 0) {
     if (capturingNow()) return false;                    // (a kernel first met inside a capture is refused in the graph; pass 0 is eager)
     cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, gridInPK<true>)); ptx = a.ptxVersion;
+#if LF_SM121_0ULP_UNLOCK
+    if (ptx == 120 || ptx == 121) { smemAttr(gridInPK<true>, SMEM); smemAttr(gridInPK<false>, SMEM); }
+    if (LF_GRID_IN_WAVES && (ptx == 120 || ptx == 121) && fitsSmem(fatSmem(16))) { smemAttr((gridInPK<true, true>), fatSmem(16)); smemAttr((gridInPK<false, true>), fatSmem(16)); }
+#else
     if (ptx == 120) { smemAttr(gridInPK<true>, SMEM); smemAttr(gridInPK<false>, SMEM); }
     if (LF_GRID_IN_WAVES && ptx == 120 && fitsSmem(fatSmem(16))) { smemAttr((gridInPK<true, true>), fatSmem(16)); smemAttr((gridInPK<false, true>), fatSmem(16)); }
+#endif
   }
+#if LF_SM121_0ULP_UNLOCK
+  if (ptx != 120 && ptx != 121) return false;
+#else
   if (ptx != 120) return false;
+#endif
   const unsigned g = (unsigned)(rows / n), tiles = g * (((unsigned)n + 15) / 16), grid = (tiles + WARPS - 1) / WARPS;
   const int fat = fitsSmem(fatSmem(16)) ? waveWarps(tiles, gemm16Sms()) : 0;
   auto go = [&](auto B) {

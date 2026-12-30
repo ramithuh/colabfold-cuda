@@ -17,7 +17,11 @@
 #include "f8l128.h"
 #if LF_F8L128_SM12 && defined(LF_AF3_MAIN_TU)
 inline bool flash8L128Sm12Ready() {
+#if LF_SM121_0ULP_UNLOCK
+  if ((ccOf() != 120 && ccOf() != 121) || !fitsSmem(f8l128::SMEM)) return false;
+#else
   if (ccOf() != 120 || !fitsSmem(f8l128::SMEM)) return false;
+#endif
   static LF_TLS int state = -1;
   if (state < 0) {
     if (capturingNow()) return false;
@@ -47,7 +51,11 @@ inline void flash8L128RR4Sm12Warm() {
 inline bool flash8L128Sm12Try(bool lines, bool spec, bool nogate, const half* qkvg, const uint8_t* K8,
                               const uint8_t* Vt8, const half* bias, int stride, half* out, int n, int NK,
                               int heads, size_t rows, int sw, bool qgPack) {
+#if LF_SM121_0ULP_UNLOCK
+  if ((ccOf() != 120 && ccOf() != 121) || rows == 0 || n <= 0 || heads <= 0 || heads > 65535 || !qkvg || !K8 || !Vt8 || !bias || !out) return false;
+#else
   if (ccOf() != 120 || rows == 0 || n <= 0 || heads <= 0 || heads > 65535 || !qkvg || !K8 || !Vt8 || !bias || !out) return false;
+#endif
   if ((stride & 7) != 0) return false;
   if (((uintptr_t)qkvg | (uintptr_t)K8 | (uintptr_t)Vt8 | (uintptr_t)bias | (uintptr_t)out) & 15) return false;
 #if LF_F8L128_RR4_SM12
@@ -2968,7 +2976,7 @@ __global__ void packKv8K(const half* __restrict__ qkvg, uint8_t* __restrict__ K8
 #endif
 // flash8's one barrier per tile and staged 16-byte epilogue are standard on sm_120.
 // Keep the L40S on its original epilogue (the staged one slowed the trunk by 0.5-1%).
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_SM121_0ULP_UNLOCK && __CUDA_ARCH__ == 1210))
 #define F8_STAGED 1
 #else
 #define F8_STAGED 0
@@ -2981,7 +2989,7 @@ __global__ void packKv8K(const half* __restrict__ qkvg, uint8_t* __restrict__ K8
 #ifndef LF_F8_LAST
 #define LF_F8_LAST 1
 #endif
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && LF_F8_LAST
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_SM121_0ULP_UNLOCK && __CUDA_ARCH__ == 1210)) && LF_F8_LAST
 #define F8_LAST 1
 #else
 #define F8_LAST 0
@@ -3004,7 +3012,7 @@ __global__ void packKv8K(const half* __restrict__ qkvg, uint8_t* __restrict__ K8
 #ifndef LF_F8_HEADC
 #define LF_F8_HEADC 1
 #endif
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && LF_F8_HEADC
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_SM121_0ULP_UNLOCK && __CUDA_ARCH__ == 1210)) && LF_F8_HEADC
 #define F8_HEADC 1
 #else
 #define F8_HEADC 0
@@ -3018,7 +3026,7 @@ __global__ void packKv8K(const half* __restrict__ qkvg, uint8_t* __restrict__ K8
 #ifndef LF_F8_HOIST
 #define LF_F8_HOIST 1
 #endif
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && LF_F8_HOIST && F8_LAST && F8_STAGED && LF_FLASH8_NOSPILL
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_SM121_0ULP_UNLOCK && __CUDA_ARCH__ == 1210)) && LF_F8_HOIST && F8_LAST && F8_STAGED && LF_FLASH8_NOSPILL
 #define F8_HOIST 1
 #else
 #define F8_HOIST 0
@@ -3036,7 +3044,7 @@ __global__ void packKv8K(const half* __restrict__ qkvg, uint8_t* __restrict__ K8
 #undef LF_GRID_LINES
 #define LF_GRID_LINES 0
 #endif
-#if LF_GRID_LINES && LF_FP8_DEVICE && LF_GRID_Q8_DEVICE && __CUDA_ARCH__ == 1200 && F8_HOIST
+#if LF_GRID_LINES && LF_FP8_DEVICE && LF_GRID_Q8_DEVICE && (__CUDA_ARCH__ == 1200 || (LF_SM121_0ULP_UNLOCK && __CUDA_ARCH__ == 1210)) && F8_HOIST
 #define F8_LINES_DEVICE 1
 #else
 #define F8_LINES_DEVICE 0
@@ -3599,7 +3607,7 @@ __global__ void __launch_bounds__(384, 2) flash8Tail96(const half* __restrict__ 
 #ifndef LF_F8H_LAST_SM89
 #define LF_F8H_LAST_SM89 1
 #endif
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_F8H_LAST_SM89 && __CUDA_ARCH__ == 890)) && LF_F8H_LAST
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_SM121_0ULP_UNLOCK && __CUDA_ARCH__ == 1210) || (LF_F8H_LAST_SM89 && __CUDA_ARCH__ == 890)) && LF_F8H_LAST
 #define F8H_LAST 1
 #define F8H_NEXT return
 #else
@@ -3615,7 +3623,7 @@ __global__ void __launch_bounds__(384, 2) flash8Tail96(const half* __restrict__ 
 #ifndef LF_F8H_HOIST_SM89
 #define LF_F8H_HOIST_SM89 1
 #endif
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_F8H_HOIST_SM89 && __CUDA_ARCH__ == 890)) && LF_F8H_HOIST && F8H_LAST
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_SM121_0ULP_UNLOCK && __CUDA_ARCH__ == 1210) || (LF_F8H_HOIST_SM89 && __CUDA_ARCH__ == 890)) && LF_F8H_HOIST && F8H_LAST
 #define F8H_HOIST 1
 #else
 #define F8H_HOIST 0

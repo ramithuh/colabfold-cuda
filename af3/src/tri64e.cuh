@@ -240,7 +240,11 @@ inline bool ready() {
 // (cs: a and b are written 16 bytes at a time; 32-bit pair indices)
 inline bool on(int Cz, int HW, bool biased, int n, size_t cs) {
   const int cc = ccOf();
+#if LF_SM121_0ULP_UNLOCK
+  const bool archOk = cc == 120 || cc == 121 || (LF_TRI64E_SM80 && cc >= 80 && cc < 89);
+#else
   const bool archOk = cc == 120 || (LF_TRI64E_SM80 && cc >= 80 && cc < 89);
+#endif
   return LF_TRI64_E12 && Cz == C && HW == C && !biased && !PAIR16 && archOk && (cs & 7) == 0 && cs < (1ull << 32) && ready();
 }
 // tiles a block, one after another under one copy of the weights: up to four, as leave every SM eight blocks

@@ -2674,7 +2674,8 @@ inline bool bf16Kernels() {
 #define LF_GRID_Q8_SM89 1
 #endif
 #include "grid_qg_pack.h"
-#if LF_GRID_Q8 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_GRID_Q8_SM89 && __CUDA_ARCH__ == 890))
+#include "sm121_0ulp.h"
+#if LF_GRID_Q8 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_SM121_0ULP_UNLOCK && __CUDA_ARCH__ == 1210) || (LF_GRID_Q8_SM89 && __CUDA_ARCH__ == 890))
 #define LF_GRID_Q8_DEVICE 1
 #else
 #define LF_GRID_Q8_DEVICE 0
@@ -3970,7 +3971,11 @@ inline bool gemm16LtLinear(size_t rows, int in, int out) {
   const bool big = gemm16Sms() >= 150;
   // (one sample's rows, 200 to 999, a small card: 768 -> 3,072 takes 5 to 31% less, 384 -> 1,536 5 to 39%, 768 -> 768 7 to 25% from 400;
   // 1,536 in keeps cuBLAS's pick, which splits k at some of these and so has other last digits)
+#if LF_SM121_0ULP_UNLOCK
+  if (LF_F16_TILES && !big && (ccOf() == 120 || ccOf() == 121 || (LF_F16_LT_SM89 && ccOf() == 89 && gemm16Sms() <= 128)) && rows >= 200 && rows < 1000) return (out >= 1536 && (in == 384 || in == 768)) || (in == 768 && out == 768 && rows >= 400);
+#else
   if (LF_F16_TILES && !big && (ccOf() == 120 || (LF_F16_LT_SM89 && ccOf() == 89 && gemm16Sms() <= 128)) && rows >= 200 && rows < 1000) return (out >= 1536 && (in == 384 || in == 768)) || (in == 768 && out == 768 && rows >= 400);
+#endif
   if (rows < 1000 || rows > INT_MAX || in < 384 || out < 768) return false;
   return !big || (in == 768 && out >= 3072 && rows <= 4500) || (in == 384 && out == 1536 && rows <= 2000);
 }
@@ -4007,7 +4012,11 @@ void linear(const T* X, TY* Y, size_t rows, int in, int out, const std::string& 
   if constexpr (std::is_same_v<T, half> && std::is_same_v<TY, half>)
     if (!transposed && beta == 0.f && LF_F16_LT && (ccMajor() == 12 || (LF_F16_LT_SM89 && ccOf() == 89 && gemm16Sms() <= 128)) && gemm16LtLinear(rows, in, out) &&
         gemm16Lt(false, out, (int)rows, in, alpha, (const half*)Wp, out, X, in, Y, out,
+#if LF_SM121_0ULP_UNLOCK
+                 gemm16Atom(rows, in, out) ? 23 : LF_F16_TILES && gemm16Sms() < 150 && (ccOf() == 120 || ccOf() == 121 || (LF_F16_LT_SM89 && ccOf() == 89 && gemm16Sms() <= 128)) ? 0 : gemm16First(out, (int)rows))) return;
+#else
                  gemm16Atom(rows, in, out) ? 23 : LF_F16_TILES && gemm16Sms() < 150 && (ccOf() == 120 || (LF_F16_LT_SM89 && ccOf() == 89 && gemm16Sms() <= 128)) ? 0 : gemm16First(out, (int)rows))) return;
+#endif
   if constexpr (std::is_same_v<T, half> && std::is_same_v<TY, half>)
     if (const int t89 = transposed || beta != 0.f ? 0 : f16Wide89(rows, in, out);
         t89 && gemm16Lt(false, out, (int)rows, in, alpha, Wp, out, X, in, Y, out, t89)) return;

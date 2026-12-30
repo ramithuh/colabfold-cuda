@@ -5,6 +5,7 @@
 // product and epilogue in their order: the same bytes. A block an SM stays: every weight resident, each warp walks tiles of 16
 // positions of one row, four warps in step, no block barrier after the weights. -DLF_TRIOUT_G8=0: the two kernels as before
 #pragma once
+#include "sm121_0ulp.h"
 namespace f8k {
 constexpr int TOG_WARPS = 8;
 constexpr size_t TOG_WG = 32768, TOG_CN = TOG_WG + 16384, TOG_ROWS = TOG_CN + 1024, TOG_ROW = 4096 + 2048;    // Wout, the gate's weight, the centre norm, a warp's rows
@@ -14,7 +15,7 @@ static_assert(TOG_ROWS + TOG_WARPS * TOG_ROW == f8a::triOutG8Smem(), "fp8pair.h'
 __global__ void __launch_bounds__(TOG_WARPS * 32, 1) triOutG8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnScale,
     const float* __restrict__ cnOffset, const half* __restrict__ Wo, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
     const F8* __restrict__ Wg8, float alpha, __nv_bfloat16* __restrict__ pair, int n, int np, bool direct) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_TRIOUT_G8_SM89 && __CUDA_ARCH__ == 890)) && LF_P8_DEVICE      // (not LF_LN8's switch: this kernel has no other form)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_SM121_0ULP_UNLOCK && __CUDA_ARCH__ == 1210) || (LF_TRIOUT_G8_SM89 && __CUDA_ARCH__ == 890)) && LF_P8_DEVICE      // (not LF_LN8's switch: this kernel has no other form)
   constexpr int C = 128, NTH = TOG_WARPS * 32, KS = C / 16, KG = C / 32;
   extern __shared__ __align__(16) unsigned char smem[];
   half* Ws = reinterpret_cast<half*>(smem);                    // [4 tiles][C k][32 n], a row's 16-byte chunks ^ ((k >> 1) & 3)

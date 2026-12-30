@@ -196,7 +196,11 @@ in8K(const float* __restrict__ msa, const float* __restrict__ lnS, const float* 
 #endif
 inline bool on8(int Cm, int o) {
   const int cc = ccOf();
+#if LF_SM121_0ULP_UNLOCK
+  return LF_OPM_IN12 && (cc == 120 || cc == 121 || (LF_OPM_IN12_SM89 && cc == 89) || (LF_OPM_IN12_SM86 && cc == 86) || (LF_OPM_IN12_SM80 && cc == 80)) && Cm == CM && o == O;
+#else
   return LF_OPM_IN12 && (cc == 120 || (LF_OPM_IN12_SM89 && cc == 89) || (LF_OPM_IN12_SM86 && cc == 86) || (LF_OPM_IN12_SM80 && cc == 80)) && Cm == CM && o == O;
+#endif
 }
 inline void run8(const float* msa, const float* lnS, const float* lnO, half* att, const float* lnS1, const float* lnO1, const half* wl,
                  const half* wr, const float* mask, half* L, half* Rr, size_t rows) {

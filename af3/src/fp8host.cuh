@@ -139,7 +139,11 @@ inline size_t deviceL2Bytes() {
 }
 inline bool triOutG8CardOk() {
   const int cc = ccOf();
+#if LF_SM121_0ULP_UNLOCK
+  return ((cc == 120 || cc == 121) && (gemm16Sms() < 114 || (LF_TRIOUT_G8_HI_SM12 && gemm16Sms() >= 170))) ||
+#else
   return (cc == 120 && (gemm16Sms() < 114 || (LF_TRIOUT_G8_HI_SM12 && gemm16Sms() >= 170))) ||
+#endif
          (LF_TRIOUT_G8_SM89 && cc == 89);
 }
 inline bool triOutG8SizeOk(int np) {

@@ -5,6 +5,7 @@
 // one wave. For the room (48 KB, two blocks an SM) K, V and the bias lie unpadded, and the bias has one stage, refilled behind a barrier
 // once the scores are seeded from it. The arithmetic is flashGridHalf's, in its order, on its 48-key tiles: the same bytes.
 // --define=LF_TOK_PACK12=0: off
+#include "sm121_0ulp.h"
 #ifndef LF_TOK_PACK12
 #define LF_TOK_PACK12 1
 #endif
@@ -22,7 +23,7 @@ __device__ __forceinline__ int off(int row, int c8) { return row * 96 + ((c8 ^ (
 template <bool OUT8>
 __global__ void __launch_bounds__(WARPS * 32, 2) packK(const half* __restrict__ qkvg, const half* __restrict__ bias, int biasStride,
     half* __restrict__ out, int n, int heads, int rows, float scale, const float* qBias) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_TOK_PACK_SM89 && __CUDA_ARCH__ == 890))
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_SM121_0ULP_UNLOCK && __CUDA_ARCH__ == 1210) || (LF_TOK_PACK_SM89 && __CUDA_ARCH__ == 890))
   extern __shared__ __align__(16) unsigned char smem[];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
   const int T = (n + 15) >> 4, units = rows * heads, first = blockIdx.x * WARPS, u0 = first / T;
@@ -210,7 +211,11 @@ inline int blocksFor(int n, size_t units) { return (int)(((size_t)((n + 15) / 16
 template <bool OUT8> bool use(int n, int stride, size_t units) {
   const int cc = ccOf();
   const size_t sms = gemm16Sms();
+#if LF_SM121_0ULP_UNLOCK
+  if (!(((cc == 120 || cc == 121) && sms < 114) || (LF_TOK_PACK_SM89 && cc == 89 && sms < 150)) || n < 113 || n > 1100 || (stride & 7) || units > 65535) return false;
+#else
   if (!((cc == 120 && sms < 114) || (LF_TOK_PACK_SM89 && cc == 89 && sms < 150)) || n < 113 || n > 1100 || (stride & 7) || units > 65535) return false;
+#endif
   static LF_TLS int ok = -1;
   if (ok < 0) {
     if (capturingNow()) return false;

@@ -324,9 +324,15 @@ inline bool ready() {
 // (a pair of 128 and an activation of 64 channels; under 128 tokens cuBLAS may split k, and rounds otherwise)
 inline bool on(bool p16, int C, int n) {
   const int cc = ccOf();
+#if LF_SM121_0ULP_UNLOCK
+  const bool archOk = cc == 120 || cc == 121 ||
+                      (LF_EMB12_SM80 && cc >= 80 && cc < 89 && bf16Kernels()) ||
+                      (LF_EMB12_MODERN && (cc == 89 || cc == 90 || cc == 100) && bf16Kernels());      // (the cards it was run on)
+#else
   const bool archOk = cc == 120 ||
                       (LF_EMB12_SM80 && cc >= 80 && cc < 89 && bf16Kernels()) ||
                       (LF_EMB12_MODERN && (cc == 89 || cc == 90 || cc == 100) && bf16Kernels());      // (the cards it was run on)
+#endif
   return LF_EMB12 && p16 && C == 128 && n >= 128 && archOk && ready();
 }
 inline void recycle(float* pair, const float* lnS, const float* lnO, const half* W, const float* left, const float* right, const int* res,

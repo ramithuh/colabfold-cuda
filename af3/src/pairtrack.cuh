@@ -1729,7 +1729,11 @@ inline int trianglePlaneSize(int n, int C) {
   // sm_120: cuBLASLt's e4m3 contraction wants 32-byte rows. An RTX PRO 4000, 128 channels, a plane of 16 mod 32 against the next
   // multiple of 32: 17 to 28% less from 496 to 1,392 (1,008: 2.32 -> 1.68 ms a call). Below 496 the other kernels' padded
   // rows cost what it saves. Off: --define=LF_TRI_ROW32=0
+#if LF_SM121_0ULP_UNLOCK
+  if (LF_TRI_ROW32 && (ccOf() == 120 || ccOf() == 121) && fp8Tensor() && m >= 496) return (m + 31) / 32 * 32;
+#else
   if (LF_TRI_ROW32 && ccOf() == 120 && fp8Tensor() && m >= 496) return (m + 31) / 32 * 32;
+#endif
   // sm_89 (Ada / L40S): cuBLASLt's e4m3->bf16 contraction also wants 32-byte rows for C <= 256 from m >= 880 (L40S R=3 trunk:
   // openbind0 1,200 -1.17%, boltz2 1,200 -1.44%, protenix2 1,200 -0.10%; C >= 320 stays unpadded). Off: --define=LF_TRI_ROW32_ADA=0
   if (LF_TRI_ROW32_ADA && ccOf() == 89 && fp8Tensor() && C <= 256 && m >= 880) return (m + 31) / 32 * 32;
@@ -4075,9 +4079,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       const bool f8 = D == 32 && (MASK_ALL_ONES || !mask) && fp8Attn();
       const bool approxGrid = gridFp8Approx(f8 ? C : 0, n);
 #if LF_GRID_QG_PACK
+#if LF_SM121_0ULP_UNLOCK
+      const bool wantQ8 = (approxGrid ? gridQ8hBuilt() : gridQ8Built()) && f8 &&
+                          (ccOf() == 120 || (!approxGrid && ccOf() == 121) || (LF_GRID_Q8_SM89 && ccOf() == 89)) &&
+                          gemm16Sms() < 150 && !tc5a::ready() && C == 128 && Wd == 128;
+#else
       const bool wantQ8 = (approxGrid ? gridQ8hBuilt() : gridQ8Built()) && f8 &&
                           (ccOf() == 120 || (LF_GRID_Q8_SM89 && ccOf() == 89)) &&
                           gemm16Sms() < 150 && !tc5a::ready() && C == 128 && Wd == 128;
+#endif
       const bool wantQgPack = wantQ8 && ccOf() == 89 && !LF_GRIDIN8H_SM89;
       const bool kv8CanHalf = f8 && ccOf() == 89 && LF_GRID_VT16 && Wd == 128 && n >= gp12::minTokens(n) && !mg::splitting(pair);
       const size_t qStrideAlloc = wantQgPack ? (size_t)(3 * Wd / 2) : (size_t)(4 * Wd);
@@ -4307,7 +4317,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_GRID_QG_PACK
         if (wantQ8) { GRID_Q8.qs = scale * LOG2E; GRID_Q8.takesLines = heads == 4 && (!approxGrid || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD); GRID_Q8.qgPack = wantQgPack; }
 #else
+#if LF_SM121_0ULP_UNLOCK
+        if ((approxGrid ? gridQ8hBuilt() : gridQ8Built()) && f8 && (ccOf() == 120 || (!approxGrid && ccOf() == 121) || (LF_GRID_Q8_SM89 && ccOf() == 89)) && gemm16Sms() < 150 && !tc5a::ready() && C == 128 && Wd == 128) { GRID_Q8.qs = scale * LOG2E; GRID_Q8.takesLines = heads == 4 && (!approxGrid || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD); }      // (--approx on 16-bit sums is flash8hSm12's)
+#else
         if ((approxGrid ? gridQ8hBuilt() : gridQ8Built()) && f8 && (ccOf() == 120 || (LF_GRID_Q8_SM89 && ccOf() == 89)) && gemm16Sms() < 150 && !tc5a::ready() && C == 128 && Wd == 128) { GRID_Q8.qs = scale * LOG2E; GRID_Q8.takesLines = heads == 4 && (!approxGrid || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD); }      // (--approx on 16-bit sums is flash8hSm12's)
+#endif
 #endif
         const bool whole = !lean && r0 == 0 && prs == pairs && C == 128 && Wd == 128;
 #if LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16
@@ -4354,7 +4368,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #else
         const bool wantGo12 = false;
 #endif
+#if LF_SM121_0ULP_UNLOCK
+        const auto wideIn = [&](size_t rowsN) { return LF_GRID_IN_WIDE && !vt8 && !wantGo12 && (ccOf() == 120 || ccOf() == 121) && (rowsN + 255) / 256 * 2 >= (size_t)gemm16Sms() * 7; };
+#else
         const auto wideIn = [&](size_t rowsN) { return LF_GRID_IN_WIDE && !vt8 && !wantGo12 && ccOf() == 120 && (rowsN + 255) / 256 * 2 >= (size_t)gemm16Sms() * 7; };
+#endif
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
         bool mla16Done = false, mla8Done = false;
         uint8_t* mlaQ8 = nullptr;

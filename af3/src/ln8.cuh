@@ -4,6 +4,7 @@
 #include <cuda_fp16.h>
 #include <cstddef>
 #include <cstdint>
+#include "sm121_0ulp.h"
 #if defined(LF_TRIM16_SM89) && LF_TRIM16_SM89
 #include <cstring>
 #include "trim16.h"
@@ -24,7 +25,7 @@
 #ifndef LF_LN8_SM80
 #define LF_LN8_SM80 1
 #endif
-#if LF_LN8 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_LN8_SM89 && __CUDA_ARCH__ == 890) || (LF_LN8_SM86 && __CUDA_ARCH__ == 860) || (LF_LN8_SM80 && __CUDA_ARCH__ == 800))
+#if LF_LN8 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_SM121_0ULP_UNLOCK && __CUDA_ARCH__ == 1210) || (LF_LN8_SM89 && __CUDA_ARCH__ == 890) || (LF_LN8_SM86 && __CUDA_ARCH__ == 860) || (LF_LN8_SM80 && __CUDA_ARCH__ == 800))
 #define LN8_DEVICE 1
 #else
 #define LN8_DEVICE 0

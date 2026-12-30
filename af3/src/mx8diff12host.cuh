@@ -2,6 +2,7 @@
 // Included inside diffusion.cuh when LF_MXFP8_DIFF_SM12 != 0 && LF_AF3_MAIN_TU && LF_FL90 && !LF_EF2_BUILD.
 #pragma once
 #include "mx8diff12.h"
+#include "sm121_0ulp.h"
 #if LF_MXFP8_DIFF_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
 namespace mx8df12 {
 struct WEntry { uint8_t* w8 = nullptr; uint32_t* sf = nullptr; int K = 0, N = 0, Np = 0; };
@@ -160,7 +161,11 @@ inline bool runFusedFfw(const half* tn, half* proj, size_t rows, int C, int I,
     ok = launchUpSwiglu(p.x8, p.sfX, p.up->w8, p.up->sf, g8, sfG, M, I, C, Mp, p.up->Np, p.ovf, STREAM) &&
          launchGemm(g8, sfG, p.down->w8, p.down->sf, proj, M, C, I, Mp, p.down->Np, C, 1.f, p.ovf, STREAM);
   }
+#if LF_SM121_0ULP_UNLOCK
+  if (!ok && quantized) lfFailJob("diffusion: the 8-bit transition did not take the input written for it");
+#else
   if (!ok && quantized) { fprintf(stderr, "diffusion: the 8-bit transition did not take the input written for it\n"); lfExit(1); }
+#endif
   return ok;
 }
 }  // namespace mx8df12

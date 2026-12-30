@@ -3912,6 +3912,49 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
 #endif
 #if LF_ADA_MX12_ON
           // (5 samples, one, or a chain's 3 or 2: any other count keeps the f16 rows)
+#if LF_SM121_0ULP_UNLOCK
+          if constexpr (!R && !A16) {
+#if LF_ADA_MX2_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
+            if (ADALN_MX.q8 && y && out && gate && !noRes && !out2 && ccOf() == 121 && tri90::smCount() < 114 &&
+                period >= 384 && period <= 65535 && rows == 5 * period && LF_ADA_GB10 && adaTokGrid(false) &&
+                ((ldg | lds) & 3) == 0 &&
+                ((reinterpret_cast<uintptr_t>(actPtr) | reinterpret_cast<uintptr_t>(y) | reinterpret_cast<uintptr_t>(gate) |
+                  reinterpret_cast<uintptr_t>(scale) | reinterpret_cast<uintptr_t>(shift)) & 15u) == 0) {
+              using A = cuda::access_property;
+              const uint64_t aProp = static_cast<uint64_t>(rows > 1536 ? A{A::persisting{}} : A{});
+              if (period > 448 && (int)rows <= 64 * tri90::smCount()) {
+                static LF_TLS bool carveMx121 = false;
+                if (!carveMx121 && !capturingNow()) {
+                  if (cudaFuncSetAttribute(adamx2_12::gatedAddAdaLnTokMxK<false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared) == cudaSuccess) {
+                    carveMx121 = true;
+                  } else {
+                    (void)cudaGetLastError();
+                  }
+                }
+                pdlLaunch(adamx2_12::gatedAddAdaLnTokMxK<false>, dim3((unsigned)period), dim3(96), 0,
+                          actPtr, y, gate, ldg, scale, shift, lds, out, ADALN_MX.q8, ADALN_MX.sf, ADALN_MX.ovf, period, aProp);
+              } else {
+                pdlLaunch(adamx2_12::gatedAddAdaLnW32MxK<false>, dim3((unsigned)period), dim3(160), 0,
+                          actPtr, y, gate, ldg, scale, shift, lds, out, ADALN_MX.q8, ADALN_MX.sf, ADALN_MX.ovf, period, aProp);
+              }
+              ADALN_MX.done = true;
+              return;
+            }
+#endif
+            if (ADALN_MX.q8 && y && out && !noRes && !out2 && (period >= 128 || rows == period) && period <= 65535 &&
+                (ccOf() == 120 || (ccOf() == 121 && !(LF_ADA_GB10 && period >= 384 && rows == 5 * period && adaTokGrid(false)))) &&
+                tri90::smCount() < 114 &&
+                (rows == 5 * period || rows == 3 * period || rows == 2 * period || rows == period)) {
+              auto kernel = rows == 5 * period ? gatedAddAdaLnTokW8K<false, false, false, false, 0, false, true, 5, true>
+                          : rows == 3 * period ? gatedAddAdaLnTokW8K<false, false, false, false, 0, false, true, 3, true>
+                          : rows == 2 * period ? gatedAddAdaLnTokW8K<false, false, false, false, 0, false, true, 2, true>
+                                               : gatedAddAdaLnTokW8K<false, false, false, false, 0, false, true, 1, true>;
+              kernel<<<period, th, 0, STREAM>>>(act, y, gate, ldg, scale, shift, lds, nullptr, period, 0.f, (uint64_t)ADALN_MX.ovf, ADALN_MX.q8, reinterpret_cast<float*>(ADALN_MX.sf));
+              ADALN_MX.done = true;
+              return;
+            }
+          }
+#else
           if constexpr (!R && !A16)
             if (ADALN_MX.q8 && y && out && !noRes && !out2 && (period >= 128 || rows == period) && period <= 65535 && ccOf() == 120 && tri90::smCount() < 114 &&
                 (rows == 5 * period || rows == 3 * period || rows == 2 * period || rows == period)) {
@@ -3923,6 +3966,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
               ADALN_MX.done = true;
               return;
             }
+#endif
 #endif
           if constexpr (!R)
             if (LF_ADA_TOK12 && y && out && !noRes && !out2 && period >= 128 && period <= 65535 && adaTokNs(rows, period) &&
@@ -8681,7 +8725,11 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
     const size_t winStageCols = noCn ? (size_t)Cc : (size_t)2 * Ca;
     // (the window's bytes, as the table's, on the padded width: the staging rows and the compact per-level inputs)
     auto winBytes = [&](int w) { return (size_t)w * n * ((size_t)(ldn + ldr) + winStageCols) * 2 + inBytes; };
+#if LF_SM121_0ULP_UNLOCK
+    if (LF_PREG_WIN12 && winForm && !f.preWinWant && (ccOf() == 120 || ccOf() == 121 || chaiPreG || (LF_PREG_WIN12_SM89 && ccOf() == 89) || win80)) {
+#else
     if (LF_PREG_WIN12 && winForm && !f.preWinWant && (ccOf() == 120 || chaiPreG || (LF_PREG_WIN12_SM89 && ccOf() == 89) || win80)) {
+#endif
       const size_t level = (size_t)n * (ldn + ldr) * 2;
       const size_t budget = (size_t)1 << (win80 ? 28 : 30);
       const int w = std::min<int>(S, (int)std::min<size_t>(16, budget / level));

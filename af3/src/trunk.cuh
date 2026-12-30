@@ -1,6 +1,7 @@
 // The trunk: embedder, template stack, MSA stack, pairformer, distogram.
 // Transcribed from src/af3/trunk/{embedder,template,msa,pairformer,trunk}-reference.js.
 #pragma once
+#include "sm121_0ulp.h"
 #include <optional>
 #include "pairtrack.cuh"
 #include "tmpl90.cuh"
@@ -4927,9 +4928,15 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const 
 #else
       false;
 #endif
+#if LF_SM121_0ULP_UNLOCK
+  const bool heads12 = LF_TRANS_HEADS && std::is_same_v<T, half> && PAIR16 && (C == 128 || ada384On(C) || goutWide256Heads) && !extraBias && !STAGES && (ada384On(C) || !shortPair((size_t)n * n, C)) &&
+                       (cc == 120 || cc == 121 || (LF_TRANS_HEADS_SM89 && cc == 89) || (LF_TRANS_HEADS_SM80 && cc >= 80 && cc < 89 && bf16Kernels())) &&
+                       !isDeadSingleAttention(B) && M.meta(B + ".singleAttention.heads") == 16;
+#else
   const bool heads12 = LF_TRANS_HEADS && std::is_same_v<T, half> && PAIR16 && (C == 128 || ada384On(C) || goutWide256Heads) && !extraBias && !STAGES && (ada384On(C) || !shortPair((size_t)n * n, C)) &&
                        (cc == 120 || (goutWide256Heads && cc == 121) || (LF_TRANS_HEADS_SM89 && cc == 89) || (LF_TRANS_HEADS_SM80 && cc >= 80 && cc < 89 && bf16Kernels())) &&
                        !isDeadSingleAttention(B) && M.meta(B + ".singleAttention.heads") == 16;
+#endif
   TRANS_HEADS.made = false; TRANS_HEADS.arm = nullptr;      // (a served job that threw in a block may have left them)
   if (heads12) {
     TRANS_HEADS.rows = (size_t)n * n;
